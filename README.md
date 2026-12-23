@@ -7,6 +7,9 @@ A fast, lightweight daily desktop wallpaper app for Linux built in **Rust** with
 
 Dayscape automatically fetches the daily Bing Image of the Day in UHD directly onto your machine, displays full photo descriptions and photographer attribution, caches your wallpaper history for offline use, and works across major Linux distributions and desktop environments — with zero telemetry, ads, or nagging.
 
+> [!NOTE]
+> This project is **100% vibe-coded** — designed, written, and iterated end-to-end with AI assistance under human direction and tested on Linux. Please review the source code yourself before running it in sensitive or high-assurance environments.
+
 ## Features
 
 - **Daily UHD Wallpapers**: Fetches Bing Image of the Day in UHD (with automatic fallback to `HPImageArchive.aspx`), respects Bing's downloadable wallpaper (`wp`) flag, validates HTTPS/CDN allowlists on every redirect, and checks image magic bytes.

@@ -1,8 +1,8 @@
-use crate::api::WallpaperItem;
+use crate::api::{WallpaperItem, safe_file_stem};
 use crate::config::{Config, library_index_path};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 static STORE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_LIBRARY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LIBRARY_ENTRIES: usize = 500;
+const STALE_TEMP_MAX_AGE: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEntry {
@@ -44,6 +45,28 @@ impl LibraryStore {
         let mut store: Self = serde_json::from_str(&raw)
             .with_context(|| format!("parse library index {}", path.display()))?;
         store.path = path.to_path_buf();
+
+        // Sanitize persisted entries (closing second-order stored terminal/link injection),
+        // deduplicate by ID keeping newest timestamp, and enforce capacity bound.
+        let mut by_id: HashMap<String, StoredEntry> = HashMap::with_capacity(store.entries.len());
+        for mut entry in store.entries.drain(..) {
+            entry.item.sanitize_in_place();
+            let id = entry.item.id.clone();
+            match by_id.get(&id) {
+                Some(prev) if prev.saved_at_epoch >= entry.saved_at_epoch => {}
+                _ => {
+                    by_id.insert(id, entry);
+                }
+            }
+        }
+        let mut deduped: Vec<StoredEntry> = by_id.into_values().collect();
+        if deduped.len() > MAX_LIBRARY_ENTRIES {
+            deduped.sort_by_key(|e| e.saved_at_epoch);
+            let excess = deduped.len() - MAX_LIBRARY_ENTRIES;
+            deduped.drain(0..excess);
+        }
+        deduped.shrink_to_fit();
+        store.entries = deduped;
         Ok(store)
     }
 
@@ -151,6 +174,32 @@ impl LibraryStore {
             .and_then(|e| e.item.local_path.as_ref())?;
         let allowed_dir = self.allowed_wallpapers_dir();
         is_confined_regular_file(path, &allowed_dir).then(|| path.clone())
+    }
+
+    /// Resolves a wallpaper's cached file path while canonicalizing `wp_dir` at most once.
+    pub fn resolve_cached_wallpaper(&self, item: &WallpaperItem, wp_dir: &Path) -> Option<PathBuf> {
+        let canon_dir = fs::canonicalize(wp_dir).ok()?;
+        if let Some(p) = item.local_path.as_ref()
+            && is_confined_with_canon_dir(p, wp_dir, &canon_dir)
+        {
+            return Some(p.clone());
+        }
+        if let Some(p) = self
+            .entries
+            .iter()
+            .find(|e| e.item.id == item.id)
+            .and_then(|e| e.item.local_path.as_ref())
+            && is_confined_with_canon_dir(p, wp_dir, &canon_dir)
+        {
+            return Some(p.clone());
+        }
+        if let Ok(stem) = safe_file_stem(&item.id) {
+            let candidate = wp_dir.join(format!("{stem}.jpg"));
+            if is_confined_with_canon_dir(&candidate, wp_dir, &canon_dir) {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     pub fn prune_cache(
@@ -305,6 +354,38 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub fn cleanup_stale_temp_files(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with('.') || (!name.ends_with(".part") && !name.ends_with(".tmp")) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn prune_wallpaper_files(
     wallpapers_dir: &Path,
     max_count: usize,
@@ -313,6 +394,7 @@ pub fn prune_wallpaper_files(
     if !wallpapers_dir.exists() {
         return Ok(Vec::new());
     }
+    let _ = cleanup_stale_temp_files(wallpapers_dir, STALE_TEMP_MAX_AGE);
     let max_count = max_count.max(1);
     let mut files: Vec<(PathBuf, u128)> = Vec::new();
     for entry in fs::read_dir(wallpapers_dir)
@@ -363,6 +445,7 @@ pub fn prune_orphaned_thumbnails(thumbs_dir: &Path, keep_ids: &HashSet<String>) 
     if !thumbs_dir.exists() {
         return Ok(0);
     }
+    let _ = cleanup_stale_temp_files(thumbs_dir, STALE_TEMP_MAX_AGE);
     let mut removed = 0usize;
     for entry in
         fs::read_dir(thumbs_dir).with_context(|| format!("read {}", thumbs_dir.display()))?
@@ -731,6 +814,7 @@ impl<J: Send + 'static> BoundedWorkerPool<J> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::thread;
@@ -911,5 +995,55 @@ mod tests {
         thread::sleep(Duration::from_millis(160));
         assert_eq!(done.load(Ordering::SeqCst), 6);
         assert_eq!(pool.active_workers(), 0);
+    }
+
+    #[test]
+    fn load_sanitizes_stored_items_and_cleans_stale_temps() {
+        let dir = temp_dir("sanitize_and_stale");
+        let wp_dir = dir.join("wallpapers");
+        fs::create_dir_all(&wp_dir).unwrap();
+        let idx_path = dir.join("library.json");
+
+        let wp_file = wp_dir.join("good_id.jpg");
+        fs::write(&wp_file, b"img").unwrap();
+
+        let mut store = LibraryStore::load_from(&idx_path).unwrap();
+        let mut dirty = sample_item("good_id", wp_file.clone());
+        dirty.title = "Bad\x1b[2JTitle\u{202E}".to_string();
+        dirty.copyright_link = "javascript:alert(1)".to_string();
+        store.upsert_item(&dirty);
+        store.save().unwrap();
+
+        let reloaded = LibraryStore::load_from(&idx_path).unwrap();
+        let list = reloaded.list_downloaded();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].title.contains('\x1b'));
+        assert!(!list[0].title.contains('\u{202E}'));
+        assert_eq!(list[0].copyright_link, "");
+        assert_eq!(
+            reloaded.resolve_cached_wallpaper(&list[0], &wp_dir),
+            Some(wp_file.clone())
+        );
+
+        let outside = dir.join("outside.jpg");
+        fs::write(&outside, b"no").unwrap();
+        let outside_item = sample_item("outside_id", outside);
+        assert!(
+            reloaded
+                .resolve_cached_wallpaper(&outside_item, &wp_dir)
+                .is_none()
+        );
+
+        let stale_part = wp_dir.join(".orphan.1.part");
+        fs::write(&stale_part, b"partial").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            cleanup_stale_temp_files(&wp_dir, Duration::from_millis(10)),
+            1
+        );
+        assert!(!stale_part.exists());
+        assert!(wp_file.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

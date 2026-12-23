@@ -220,8 +220,20 @@ fn cmd_step(args: StepArgs, delta: isize) -> Result<()> {
 }
 
 fn cmd_status() -> Result<()> {
-    let cfg = Config::load().unwrap_or_default();
-    let library = LibraryStore::load().unwrap_or_default();
+    let cfg = match Config::load() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Warning: failed to load config, using defaults: {err:#}");
+            Config::default()
+        }
+    };
+    let library = match LibraryStore::load() {
+        Ok(lib) => lib,
+        Err(err) => {
+            eprintln!("Warning: failed to load library index, using empty store: {err:#}");
+            LibraryStore::default()
+        }
+    };
     let downloaded = library.list_downloaded();
     let current_meta = cfg
         .last_applied_id

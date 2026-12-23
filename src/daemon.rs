@@ -1,11 +1,11 @@
-use crate::api::{BingClient, WallpaperItem, compute_next_index, safe_file_stem};
+use crate::api::{BingClient, WallpaperItem, compute_next_index};
 use crate::config::{
     APP_NAME, Config, config_dir, current_euid, ensure_app_dirs, ensure_private_dir,
     resolve_trusted_sibling_exe, thumbs_dir, wallpapers_dir,
 };
 use crate::storage::{
-    BoundedWorkerPool, LibraryStore, StatePersister, is_confined_regular_file,
-    prune_orphaned_thumbnails, prune_wallpaper_files,
+    BoundedWorkerPool, LibraryStore, StatePersister, prune_orphaned_thumbnails,
+    prune_wallpaper_files,
 };
 use crate::tray::{TrayCommand, TrayController, TrayState, spawn_tray};
 use crate::wallpaper::{apply_wallpaper_headless, open_url};
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -96,22 +96,39 @@ fn is_trusted_runtime_dir(path: &Path) -> bool {
     true
 }
 
+fn read_ipc_command<'a>(stream: &mut UnixStream, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let mut len = 0usize;
+    while len < buf.len() {
+        match stream.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(nl) = buf[len..len + n].iter().position(|&b| b == b'\n') {
+                    len += nl;
+                    break;
+                }
+                len += n;
+            }
+            Err(_) => return None,
+        }
+    }
+    std::str::from_utf8(&buf[..len]).ok().map(str::trim)
+}
+
 fn send_daemon_command_to(sock_path: &Path, cmd: &str) -> bool {
     let Ok(mut stream) = UnixStream::connect(sock_path) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    if stream.write_all(cmd.as_bytes()).is_err() || stream.write_all(b"\n").is_err() {
         return false;
     }
     let _ = stream.flush();
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream.take(64));
-    if reader.read_line(&mut line).is_err() {
+    let mut reply = [0u8; 16];
+    let Ok(n) = stream.read(&mut reply) else {
         return false;
-    }
-    line.starts_with("OK")
+    };
+    reply[..n].starts_with(b"OK")
 }
 
 pub fn send_daemon_command(cmd: &str) -> bool {
@@ -138,8 +155,20 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
         return Ok(());
     };
 
-    let mut config = Config::load().unwrap_or_default();
-    let mut library = LibraryStore::load().unwrap_or_default();
+    let mut config = match Config::load() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Warning: failed to load config, using defaults: {err:#}");
+            Config::default()
+        }
+    };
+    let mut library = match LibraryStore::load() {
+        Ok(lib) => lib,
+        Err(err) => {
+            eprintln!("Warning: failed to load library index, using empty store: {err:#}");
+            LibraryStore::default()
+        }
+    };
     let client = BingClient::new_daemon();
     let persister = StatePersister::new();
 
@@ -198,15 +227,12 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                     let Ok(mut stream) = incoming else {
                         continue;
                     };
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                    let mut line = String::new();
-                    let Ok(cloned) = stream.try_clone() else {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+                    let mut buf = [0u8; 64];
+                    let Some(cmd) = read_ipc_command(&mut stream, &mut buf) else {
                         continue;
                     };
-                    let mut reader = BufReader::new(cloned.take(64));
-                    let _ = reader.read_line(&mut line);
-                    let cmd = line.trim();
                     match cmd {
                         "PING" => {
                             let _ = stream.write_all(b"OK\n");
@@ -591,17 +617,7 @@ fn spawn_gui_window(activation_token: Option<&str>, gui_child: &mut Option<(Chil
 }
 
 fn confined_cached(library: &LibraryStore, item: &WallpaperItem) -> Option<PathBuf> {
-    let wp_dir = wallpapers_dir();
-    item.local_path
-        .clone()
-        .filter(|p| is_confined_regular_file(p, &wp_dir))
-        .or_else(|| library.get_local_path(&item.id))
-        .or_else(|| {
-            safe_file_stem(&item.id)
-                .ok()
-                .map(|stem| wp_dir.join(format!("{stem}.jpg")))
-                .filter(|p| is_confined_regular_file(p, &wp_dir))
-        })
+    library.resolve_cached_wallpaper(item, &wallpapers_dir())
 }
 
 fn spawn_fetch(
@@ -774,6 +790,7 @@ fn prefetch_adjacent(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::time::SystemTime;
@@ -797,13 +814,11 @@ mod tests {
         let server = thread::spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(mut stream) = incoming else { break };
-                let mut line = String::new();
-                if let Ok(cloned) = stream.try_clone() {
-                    let _ = BufReader::new(cloned.take(64)).read_line(&mut line);
-                }
+                let mut buf = [0u8; 64];
+                let cmd = read_ipc_command(&mut stream, &mut buf).unwrap_or("");
                 let _ = stream.write_all(b"OK\n");
                 let _ = stream.flush();
-                if line.trim() == "QUIT" {
+                if cmd == "QUIT" {
                     break;
                 }
             }

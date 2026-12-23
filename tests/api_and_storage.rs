@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use dayscape::api::{
     BingClient, WallpaperItem, make_wallpaper_id, parse_v2_wallpapers_json, validate_download_url,
 };
@@ -168,6 +170,54 @@ fn download_wallpaper_and_thumbnail_cache_hits_and_error_handling() {
     let html_err = client.download_wallpaper(&html_item, &wp_dir);
     assert!(html_err.is_err());
     assert!(!wp_dir.join("html_item.jpg").exists());
+
+    // Oversized Content-Length must be rejected upfront without creating a target file.
+    let huge_listener = TcpListener::bind("127.0.0.1:0").expect("bind huge server");
+    let huge_addr = huge_listener.local_addr().unwrap();
+    let huge_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = huge_listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\nContent-Type: image/jpeg\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        }
+    });
+    let huge_item = sample_item(
+        "huge_item",
+        &format!("http://{huge_addr}/th?id=OHR.Huge_UHD.jpg"),
+    );
+    assert!(client.download_wallpaper(&huge_item, &wp_dir).is_err());
+    assert!(!wp_dir.join("huge_item.jpg").exists());
+    let _ = huge_handle.join();
+
+    // Truncated body (fewer bytes than Content-Length) must be rejected and leave no cached file.
+    let trunc_listener = TcpListener::bind("127.0.0.1:0").expect("bind trunc server");
+    let trunc_addr = trunc_listener.local_addr().unwrap();
+    let trunc_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = trunc_listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nContent-Type: image/jpeg\r\nConnection: close\r\n\r\n".to_vec();
+            resp.extend_from_slice(b"\xff\xd8\xff\xe0TRUNCATED_JPEG_BYTES");
+            let _ = stream.write_all(&resp);
+            let _ = stream.flush();
+        }
+    });
+    let trunc_item = sample_item(
+        "trunc_item",
+        &format!("http://{trunc_addr}/th?id=OHR.Trunc_UHD.jpg"),
+    );
+    assert!(client.download_wallpaper(&trunc_item, &wp_dir).is_err());
+    assert!(!wp_dir.join("trunc_item.jpg").exists());
+    let part_leftovers: Vec<_> = fs::read_dir(&wp_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        .collect();
+    assert!(part_leftovers.is_empty());
+    let _ = trunc_handle.join();
 
     // Path traversal ID must be rejected and cannot escape wp_dir.
     let traversal_item = sample_item("../../evil", &ok_server.url("/th?id=OHR.Test_UHD.jpg"));

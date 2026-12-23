@@ -322,7 +322,7 @@ struct AppState {
     last_self_save: Instant,
     prefetch_inflight: HashSet<String>,
     library_dirty: bool,
-    thumb_widgets: HashMap<String, gtk4::Picture>,
+    thumb_widgets: HashMap<String, glib::WeakRef<gtk4::Picture>>,
     _config_monitor: Option<gio::FileMonitor>,
 }
 
@@ -373,8 +373,20 @@ struct UiRefs {
 
 pub fn run_window() -> Result<()> {
     ensure_app_dirs()?;
-    let config = Config::load().unwrap_or_default();
-    let library = LibraryStore::load().unwrap_or_default();
+    let config = match Config::load() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Warning: failed to load config, using defaults: {err:#}");
+            Config::default()
+        }
+    };
+    let library = match LibraryStore::load() {
+        Ok(lib) => lib,
+        Err(err) => {
+            eprintln!("Warning: failed to load library index, using empty store: {err:#}");
+            LibraryStore::default()
+        }
+    };
     let client = BingClient::new();
 
     let app = adw::Application::builder().application_id(APP_ID).build();
@@ -1314,7 +1326,12 @@ fn handle_ui_event(
             if seq != state.borrow().gallery_seq.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some(pic) = state.borrow().thumb_widgets.get(&id).cloned() {
+            if let Some(pic) = state
+                .borrow()
+                .thumb_widgets
+                .get(&id)
+                .and_then(glib::WeakRef::upgrade)
+            {
                 let format = if has_alpha {
                     gdk::MemoryFormat::R8g8b8a8
                 } else {
@@ -1929,7 +1946,7 @@ fn render_library(refs: &UiRefs, state: &Rc<RefCell<AppState>>, ui_tx: &Sender<U
         state
             .borrow_mut()
             .thumb_widgets
-            .insert(item.id.clone(), pic);
+            .insert(item.id.clone(), pic.downgrade());
         thumb_pool.submit(ThumbJob {
             seq,
             item,
@@ -1982,17 +1999,7 @@ fn render_library_or_mark(refs: &UiRefs, state: &Rc<RefCell<AppState>>, ui_tx: &
 }
 
 fn confined_cached_path(st: &AppState, item: &WallpaperItem) -> Option<PathBuf> {
-    let wp_dir = wallpapers_dir();
-    item.local_path
-        .clone()
-        .filter(|p| is_confined_regular_file(p, &wp_dir))
-        .or_else(|| st.library.get_local_path(&item.id))
-        .or_else(|| {
-            safe_file_stem(&item.id)
-                .ok()
-                .map(|stem| wp_dir.join(format!("{stem}.jpg")))
-                .filter(|p| is_confined_regular_file(p, &wp_dir))
-        })
+    st.library.resolve_cached_wallpaper(item, &wallpapers_dir())
 }
 
 fn persist_config(st: &mut AppState) {

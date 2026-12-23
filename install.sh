@@ -136,7 +136,7 @@ EOF
 fi
 
 echo "==> Building release binary..."
-cargo build --release
+cargo build --release --locked
 
 BIN_DIR="${PREFIX}/bin"
 BIN_PATH="${BIN_DIR}/dayscape"

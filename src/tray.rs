@@ -168,6 +168,7 @@ fn is_running_in_sandbox() -> bool {
 struct TrayUpdateSlot {
     last_sent: Option<TrayState>,
     pending: Option<TrayState>,
+    worker_active: bool,
     shutdown: bool,
 }
 
@@ -176,16 +177,23 @@ impl TrayUpdateSlot {
         Self {
             last_sent: Some(initial),
             pending: None,
+            worker_active: false,
             shutdown: false,
         }
     }
 
-    fn enqueue(&mut self, next: TrayState) -> bool {
+    /// Returns `(should_notify, should_spawn)`.
+    fn enqueue(&mut self, next: TrayState) -> (bool, bool) {
         if self.shutdown || (self.pending.is_none() && self.last_sent.as_ref() == Some(&next)) {
-            return false;
+            return (false, false);
         }
         self.pending = Some(next);
-        true
+        if self.worker_active {
+            (true, false)
+        } else {
+            self.worker_active = true;
+            (false, true)
+        }
     }
 
     fn take_next(&mut self) -> Option<TrayState> {
@@ -200,17 +208,94 @@ impl TrayUpdateSlot {
 
 pub struct TrayController {
     slot: Arc<(Mutex<TrayUpdateSlot>, Condvar)>,
+    handle: ksni::blocking::Handle<DayscapeTray>,
 }
 
 impl TrayController {
     pub fn update_state(&self, next: TrayState) {
         let (lock, cvar) = &*self.slot;
-        let should_notify = match lock.lock() {
+        let (should_notify, should_spawn) = match lock.lock() {
             Ok(mut slot) => slot.enqueue(next),
             Err(poisoned) => poisoned.into_inner().enqueue(next),
         };
         if should_notify {
             cvar.notify_one();
+            return;
+        }
+        if !should_spawn {
+            return;
+        }
+
+        let slot_bg = Arc::clone(&self.slot);
+        let handle = self.handle.clone();
+        let spawned = thread::Builder::new()
+            .name("tray-updater".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (lock, cvar) = &*slot_bg;
+                loop {
+                    let next_opt = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        if guard.shutdown {
+                            guard.worker_active = false;
+                            None
+                        } else if let Some(next) = guard.take_next() {
+                            Some(next)
+                        } else {
+                            // Brief idle linger to coalesce rapid bursts before exiting the thread.
+                            let (mut guard, _) = match cvar
+                                .wait_timeout(guard, std::time::Duration::from_millis(30))
+                            {
+                                Ok(pair) => pair,
+                                Err(p) => p.into_inner(),
+                            };
+                            if guard.shutdown {
+                                guard.worker_active = false;
+                                None
+                            } else if let Some(next) = guard.take_next() {
+                                Some(next)
+                            } else {
+                                guard.worker_active = false;
+                                None
+                            }
+                        }
+                    };
+                    let Some(next) = next_opt else {
+                        break;
+                    };
+                    if handle
+                        .update(move |tray| {
+                            tray.state = next;
+                        })
+                        .is_none()
+                    {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard.worker_active = false;
+                        break;
+                    }
+                }
+            });
+
+        if spawned.is_err() {
+            let fallback = {
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.worker_active = false;
+                guard.take_next()
+            };
+            if let Some(next) = fallback {
+                let _ = self.handle.update(move |tray| {
+                    tray.state = next;
+                });
+            }
         }
     }
 
@@ -220,7 +305,8 @@ impl TrayController {
             Ok(mut slot) => slot.shutdown = true,
             Err(poisoned) => poisoned.into_inner().shutdown = true,
         }
-        cvar.notify_one();
+        cvar.notify_all();
+        let _ = self.handle.shutdown();
     }
 }
 
@@ -247,50 +333,7 @@ pub fn spawn_tray(
     {
         Ok(handle) => {
             let slot = Arc::new((Mutex::new(TrayUpdateSlot::new(initial)), Condvar::new()));
-            let slot_bg = Arc::clone(&slot);
-            let _ = thread::Builder::new()
-                .name("tray-updater".to_string())
-                .stack_size(256 * 1024)
-                .spawn(move || {
-                    let (lock, cvar) = &*slot_bg;
-                    loop {
-                        let next_opt = {
-                            let mut guard = match lock.lock() {
-                                Ok(g) => g,
-                                Err(p) => p.into_inner(),
-                            };
-                            while !guard.shutdown && guard.pending.is_none() {
-                                guard = match cvar.wait(guard) {
-                                    Ok(g) => g,
-                                    Err(p) => p.into_inner(),
-                                };
-                            }
-                            if guard.shutdown {
-                                None
-                            } else {
-                                Some(guard.take_next())
-                            }
-                        };
-                        match next_opt {
-                            None => {
-                                let _ = handle.shutdown();
-                                break;
-                            }
-                            Some(Some(next)) => {
-                                if handle
-                                    .update(move |tray| {
-                                        tray.state = next;
-                                    })
-                                    .is_none()
-                                {
-                                    break;
-                                }
-                            }
-                            Some(None) => {}
-                        }
-                    }
-                });
-            Some(TrayController { slot })
+            Some(TrayController { slot, handle })
         }
         Err(err) => {
             eprintln!("Warning: StatusNotifierItem tray unavailable: {err}");
@@ -382,6 +425,7 @@ fn build_tray_icon_32() -> Icon {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -439,17 +483,17 @@ mod tests {
         let mut slot = TrayUpdateSlot::new(state("A"));
 
         // Identical to last_sent is skipped.
-        assert!(!slot.enqueue(state("A")));
+        assert_eq!(slot.enqueue(state("A")), (false, false));
         assert_eq!(slot.take_next(), None);
 
-        // Rapid updates coalesce so only the newest state is applied.
-        assert!(slot.enqueue(state("B")));
-        assert!(slot.enqueue(state("C")));
+        // Rapid updates coalesce so only the newest state is applied and only one worker spawns.
+        assert_eq!(slot.enqueue(state("B")), (false, true));
+        assert_eq!(slot.enqueue(state("C")), (true, false));
         assert_eq!(slot.take_next(), Some(state("C")));
         assert_eq!(slot.take_next(), None);
 
         // Re-sending the just-applied state is skipped.
-        assert!(!slot.enqueue(state("C")));
+        assert_eq!(slot.enqueue(state("C")), (false, false));
         assert_eq!(slot.take_next(), None);
     }
 }

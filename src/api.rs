@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -93,6 +94,107 @@ struct RawClassicImage {
     wp: bool,
 }
 
+impl WallpaperItem {
+    /// Re-sanitizes display strings, links, and IDs when loading persisted data from disk.
+    pub fn sanitize_in_place(&mut self) {
+        self.startdate = sanitize_display_text(&self.startdate, 64, false);
+        self.full_date_string = sanitize_display_text(&self.full_date_string, 64, false);
+        self.source_type = sanitize_display_text(&self.source_type, 64, false);
+        self.title = sanitize_display_text(&self.title, 300, false);
+        self.headline = sanitize_display_text(&self.headline, 300, false);
+        self.copyright_text = sanitize_display_text(&self.copyright_text, 300, false);
+        self.description = sanitize_display_text(&self.description, 1200, true);
+        self.copyright_link = sanitize_bing_link(&self.copyright_link);
+        self.quiz_link = sanitize_bing_link(&self.quiz_link);
+        if safe_file_stem(&self.id).is_err() {
+            self.id = make_wallpaper_id(&self.startdate, &self.urlbase);
+        }
+    }
+}
+
+pub fn is_permitted_connect_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_permitted_connect_ipv4(v4, allow_loopback),
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            // Handle IPv4-mapped IPv6 (::ffff:a.b.c.d) using IPv4 rules.
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0xffff
+            {
+                let v4 = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_permitted_connect_ipv4(v4, allow_loopback);
+            }
+            if v6.is_loopback() {
+                return allow_loopback;
+            }
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+fn is_permitted_connect_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
+    if v4.is_loopback() {
+        return allow_loopback;
+    }
+    let oct = v4.octets();
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
+    let is_benchmark = oct[0] == 198 && (oct[1] & 0xFE) == 18;
+    let is_reserved = oct[0] >= 240;
+    !(v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || is_cgnat
+        || is_benchmark
+        || is_reserved)
+}
+
+#[derive(Debug)]
+struct PublicIpResolver {
+    inner: ureq::unversioned::resolver::DefaultResolver,
+    allow_loopback: bool,
+}
+
+impl ureq::unversioned::resolver::Resolver for PublicIpResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let resolved = self.inner.resolve(uri, config, timeout)?;
+        let mut filtered = self.empty();
+        for addr in &resolved {
+            if is_permitted_connect_ip(addr.ip(), self.allow_loopback) {
+                filtered.push(*addr);
+            }
+        }
+        if filtered.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(filtered)
+    }
+}
+
 #[derive(Clone)]
 pub struct BingClient {
     agent: ureq::Agent,
@@ -120,6 +222,8 @@ impl BingClient {
     }
 
     fn with_options(allow_loopback: bool, max_idle_conns: usize) -> Self {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let config = ureq::Agent::config_builder()
             .https_only(!allow_loopback)
             .user_agent(USER_AGENT)
@@ -136,8 +240,16 @@ impl BingClient {
             .max_redirects(0)
             .max_redirects_will_error(false)
             .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            PublicIpResolver {
+                inner: ureq::unversioned::resolver::DefaultResolver::default(),
+                allow_loopback,
+            },
+        );
         Self {
-            agent: config.into(),
+            agent,
             allow_loopback,
             inflight: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
         }
@@ -239,6 +351,13 @@ impl BingClient {
 
     fn fetch_text_with_redirects(&self, url: &str, max_bytes: u64) -> Result<String> {
         let (_final_url, mut resp) = self.get_with_validated_redirects(url)?;
+        if let Some(len) = parse_declared_content_length(resp.headers())?
+            && len > max_bytes
+        {
+            return Err(anyhow!(
+                "response from {url} declared Content-Length {len} exceeding limit {max_bytes}"
+            ));
+        }
         resp.body_mut()
             .with_config()
             .limit(max_bytes)
@@ -297,6 +416,17 @@ impl BingClient {
         };
 
         let (final_url, mut resp) = self.get_with_validated_redirects(url)?;
+        let expected_len = parse_declared_content_length(resp.headers())?;
+        if expected_len == Some(0) {
+            return Err(anyhow!("downloaded empty response from {final_url}"));
+        }
+        if let Some(len) = expected_len
+            && len > MAX_DOWNLOAD_BYTES
+        {
+            return Err(anyhow!(
+                "image download declared Content-Length {len} exceeding {MAX_DOWNLOAD_BYTES} bytes limit from {final_url}"
+            ));
+        }
         let mut reader = resp.body_mut().as_reader();
 
         // Read initial bytes directly into a stack buffer (at least 12 bytes if available)
@@ -364,6 +494,14 @@ impl BingClient {
                     .with_context(|| format!("write temp image {}", part_path.display()))?;
             }
 
+            if let Some(expected) = expected_len
+                && total_bytes != expected
+            {
+                return Err(anyhow!(
+                    "truncated image download from {final_url}: got {total_bytes} of {expected} bytes"
+                ));
+            }
+
             file.sync_data()
                 .with_context(|| format!("sync temp image {}", part_path.display()))?;
             drop(file);
@@ -396,9 +534,27 @@ impl Drop for InflightGuard {
     }
 }
 
+fn parse_declared_content_length(headers: &ureq::http::HeaderMap) -> Result<Option<u64>> {
+    let Some(val) = headers.get("content-length") else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map_err(|_| anyhow!("invalid non-ASCII Content-Length header"))?
+        .trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(anyhow!("malformed Content-Length header: {s:?}"));
+    }
+    let parsed = s
+        .parse::<u64>()
+        .map_err(|_| anyhow!("invalid Content-Length number: {s:?}"))?;
+    Ok(Some(parsed))
+}
+
 pub fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
     let loc = location.trim();
     if loc.is_empty()
+        || loc.contains('\\')
         || loc
             .chars()
             .any(|c| c.is_ascii_control() || c.is_whitespace())
@@ -445,12 +601,13 @@ pub fn validate_download_url(url: &str, allow_loopback: bool) -> Result<()> {
             "invalid download URL: empty or surrounding whitespace"
         ));
     }
-    if url
-        .chars()
-        .any(|c| c.is_ascii_control() || c.is_whitespace())
+    if url.contains('\\')
+        || url
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
     {
         return Err(anyhow!(
-            "invalid download URL: contains control/whitespace characters"
+            "invalid download URL: contains backslash/control/whitespace characters"
         ));
     }
 
@@ -526,6 +683,13 @@ pub(crate) fn parse_authority_host_port(authority: &str) -> Result<(String, Opti
     if host.is_empty() {
         return Err(anyhow!("missing URL host"));
     }
+    if authority.starts_with('[') {
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(anyhow!("invalid IPv6 literal in URL authority"));
+        }
+    } else if host.parse::<Ipv4Addr>().is_err() && !is_valid_dns_hostname(&host) {
+        return Err(anyhow!("invalid DNS hostname in URL authority: {host}"));
+    }
 
     let port = match port_str {
         None => None,
@@ -542,6 +706,21 @@ pub(crate) fn parse_authority_host_port(authority: &str) -> Result<(String, Opti
     };
 
     Ok((host, port))
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 pub fn is_supported_image_bytes(bytes: &[u8]) -> bool {
@@ -844,6 +1023,7 @@ fn format_classic_date(startdate: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1068,5 +1248,41 @@ mod tests {
         assert_eq!(items[0].title, "Valid image with unsafe links");
         assert_eq!(items[0].copyright_link, "");
         assert_eq!(items[0].quiz_link, "");
+    }
+
+    #[test]
+    fn permitted_connect_ip_blocks_non_global_ranges() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(!is_permitted_connect_ip(ip("203.0.113.1"), false));
+        assert!(is_permitted_connect_ip(ip("13.107.21.200"), false));
+        assert!(is_permitted_connect_ip(ip("2620:1ec:c11::200"), false));
+
+        assert!(!is_permitted_connect_ip(ip("127.0.0.1"), false));
+        assert!(is_permitted_connect_ip(ip("127.0.0.1"), true));
+        assert!(!is_permitted_connect_ip(ip("::1"), false));
+        assert!(is_permitted_connect_ip(ip("::1"), true));
+
+        assert!(!is_permitted_connect_ip(ip("10.0.0.1"), false));
+        assert!(!is_permitted_connect_ip(ip("172.16.0.1"), false));
+        assert!(!is_permitted_connect_ip(ip("192.168.1.1"), false));
+        assert!(!is_permitted_connect_ip(ip("169.254.169.254"), false));
+        assert!(!is_permitted_connect_ip(ip("100.64.0.1"), false));
+        assert!(!is_permitted_connect_ip(ip("0.0.0.0"), false));
+        assert!(!is_permitted_connect_ip(ip("fe80::1"), false));
+        assert!(!is_permitted_connect_ip(ip("fc00::1"), false));
+        assert!(!is_permitted_connect_ip(
+            ip("::ffff:169.254.169.254"),
+            false
+        ));
+        assert!(!is_permitted_connect_ip(ip("::ffff:127.0.0.1"), false));
+        assert!(is_permitted_connect_ip(ip("::ffff:127.0.0.1"), true));
+    }
+
+    #[test]
+    fn url_validation_rejects_backslash_and_malformed_hosts() {
+        assert!(validate_download_url(r"https://evil.com\.bing.com/a.jpg", false).is_err());
+        assert!(validate_download_url("https://bad_host.bing.com/a.jpg", false).is_err());
+        assert!(validate_download_url("https://-bad.bing.com/a.jpg", false).is_err());
+        assert!(validate_download_url("https://www.bing.com/th?id=a.jpg", false).is_ok());
     }
 }

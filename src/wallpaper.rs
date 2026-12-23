@@ -720,9 +720,12 @@ fn spawn_and_reap(mut cmd: Command) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Ok(mut child) = cmd.spawn() {
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
+        let _ = thread::Builder::new()
+            .name("xdg-reaper".to_string())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
 }
 
@@ -730,6 +733,7 @@ pub fn is_safe_http_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed != url
+        || url.contains('\\')
         || url
             .chars()
             .any(|c| c.is_ascii_control() || c.is_whitespace())
@@ -761,11 +765,14 @@ pub fn open_url(url: &str) {
 }
 
 pub fn open_folder(path: &Path) {
-    if !path.is_dir() {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return;
+    };
+    if !canon.is_dir() {
         return;
     }
     let mut cmd = Command::new("xdg-open");
-    cmd.arg(path);
+    cmd.arg(canon);
     spawn_and_reap(cmd);
 }
 
@@ -911,6 +918,7 @@ const DAYSCAPE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 "##;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1050,6 +1058,7 @@ mod tests {
         assert!(!is_safe_http_url("steam://run/123"));
         assert!(!is_safe_http_url("https://www.bing.com/\nrm -rf"));
         assert!(!is_safe_http_url("https://user@www.bing.com/"));
+        assert!(!is_safe_http_url(r"https://evil.com\.bing.com/phish"));
     }
 
     #[test]

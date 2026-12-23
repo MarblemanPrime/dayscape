@@ -11,15 +11,16 @@ categories = ["gui", "multimedia::images"]
 [dependencies]
 anyhow = "1"
 async-channel = { version = "2", optional = true }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive"] }
 dirs = "5"
 gtk4 = { version = "0.9", features = ["v4_10"], optional = true }
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 libadwaita = { version = "0.7", features = ["v1_4"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
-ureq = "3"
+ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 
 [features]
 default = ["gui"]
@@ -34,7 +35,17 @@ name = "dayscape-tray"
 path = "src/bin/dayscape-tray.rs"
 
 [profile.release]
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"

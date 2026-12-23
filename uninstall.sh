@@ -47,11 +47,16 @@ done
 CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 
+if [[ -x "${PREFIX}/bin/dayscape" ]]; then
+    "${PREFIX}/bin/dayscape" quit >/dev/null 2>&1 || true
+fi
+
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now dayscape.timer >/dev/null 2>&1 || true
 fi
 
 rm -f "${PREFIX}/bin/dayscape"
+rm -f "${PREFIX}/bin/dayscape-tray"
 rm -f "${DATA_HOME}/applications/dayscape.desktop"
 rm -f "${DATA_HOME}/icons/hicolor/scalable/apps/dayscape.svg"
 rm -f "${CONFIG_HOME}/autostart/dayscape.desktop"

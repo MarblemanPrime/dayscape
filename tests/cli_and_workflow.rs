@@ -118,3 +118,37 @@ fn cli_install_desktop_writes_files_to_isolated_xdg_data_home() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_quit_and_tray_binary_cli_flags_work_isolated() {
+    let root = temp_dir("quit_and_tray");
+    let sock = root.join("nonexistent.sock");
+
+    let quit_out = Command::new(bin_path())
+        .arg("quit")
+        .env("DAYSCAPE_CONTROL_SOCK", &sock)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .output()
+        .unwrap();
+    assert!(quit_out.status.success());
+    let quit_text = String::from_utf8_lossy(&quit_out.stdout);
+    assert!(quit_text.contains("not running"));
+
+    let tray_bin = env!("CARGO_BIN_EXE_dayscape-tray");
+    let tray_help = Command::new(tray_bin).arg("--help").output().unwrap();
+    assert!(tray_help.status.success());
+    assert!(String::from_utf8_lossy(&tray_help.stdout).contains("--opportunistic"));
+
+    let tray_ver = Command::new(tray_bin).arg("--version").output().unwrap();
+    assert!(tray_ver.status.success());
+    assert!(String::from_utf8_lossy(&tray_ver.stdout).contains("dayscape-tray"));
+
+    let tray_bad = Command::new(tray_bin)
+        .arg("--unknown-flag")
+        .output()
+        .unwrap();
+    assert!(!tray_bad.status.success());
+
+    let _ = fs::remove_dir_all(&root);
+}

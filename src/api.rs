@@ -108,15 +108,31 @@ impl Default for BingClient {
 
 impl BingClient {
     pub fn new() -> Self {
-        Self::with_allow_loopback(false)
+        Self::with_options(false, 2)
+    }
+
+    pub fn new_daemon() -> Self {
+        Self::with_options(false, 0)
     }
 
     pub fn with_allow_loopback(allow_loopback: bool) -> Self {
+        Self::with_options(allow_loopback, 2)
+    }
+
+    fn with_options(allow_loopback: bool, max_idle_conns: usize) -> Self {
         let config = ureq::Agent::config_builder()
+            .https_only(!allow_loopback)
+            .user_agent(USER_AGENT)
             .timeout_resolve(Some(Duration::from_secs(5)))
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(20)))
+            .max_response_header_size(16 * 1024)
+            .input_buffer_size(32 * 1024)
+            .output_buffer_size(4 * 1024)
+            .max_idle_connections(max_idle_conns)
+            .max_idle_connections_per_host(max_idle_conns)
+            .max_idle_age(Duration::from_secs(15))
             .max_redirects(0)
             .max_redirects_will_error(false)
             .build();
@@ -170,12 +186,7 @@ impl BingClient {
             let mut last_err = None;
             let mut resp_opt = None;
             for attempt in 0..2 {
-                match self
-                    .agent
-                    .get(&current_url)
-                    .header("User-Agent", USER_AGENT)
-                    .call()
-                {
+                match self.agent.get(&current_url).call() {
                     Ok(resp) => {
                         resp_opt = Some(resp);
                         break;
@@ -236,7 +247,7 @@ impl BingClient {
     }
 
     pub fn download_wallpaper(&self, item: &WallpaperItem, dir: &Path) -> Result<PathBuf> {
-        fs::create_dir_all(dir)
+        crate::config::ensure_private_dir(dir)
             .with_context(|| format!("create wallpapers dir {}", dir.display()))?;
         let stem = safe_file_stem(&item.id)?;
         let target = dir.join(format!("{stem}.jpg"));
@@ -248,7 +259,7 @@ impl BingClient {
     }
 
     pub fn download_thumbnail(&self, item: &WallpaperItem, dir: &Path) -> Result<PathBuf> {
-        fs::create_dir_all(dir)
+        crate::config::ensure_private_dir(dir)
             .with_context(|| format!("create thumbnails dir {}", dir.display()))?;
         let stem = safe_file_stem(&item.id)?;
         let target = dir.join(format!("{stem}_thumb.jpg"));
@@ -288,29 +299,24 @@ impl BingClient {
         let (final_url, mut resp) = self.get_with_validated_redirects(url)?;
         let mut reader = resp.body_mut().as_reader();
 
-        // Buffer initial bytes (up to 64 KiB, at least 12 bytes if available) to verify image
-        // magic bytes before creating any temporary file on disk.
-        let mut first_buf = Vec::with_capacity(STREAM_CHUNK_BYTES);
+        // Read initial bytes directly into a stack buffer (at least 12 bytes if available)
+        // to verify image magic bytes before creating any temporary file on disk.
         let mut chunk = [0u8; STREAM_CHUNK_BYTES];
-        while first_buf.len() < 12 {
+        let mut filled = 0usize;
+        while filled < 12 {
             let n = reader
-                .read(&mut chunk)
+                .read(&mut chunk[filled..])
                 .with_context(|| format!("read image header from {final_url}"))?;
             if n == 0 {
                 break;
             }
-            first_buf.extend_from_slice(&chunk[..n]);
-            if first_buf.len() as u64 > MAX_DOWNLOAD_BYTES {
-                return Err(anyhow!(
-                    "image download exceeded {MAX_DOWNLOAD_BYTES} bytes limit from {final_url}"
-                ));
-            }
+            filled += n;
         }
 
-        if first_buf.is_empty() {
+        if filled == 0 {
             return Err(anyhow!("downloaded empty response from {final_url}"));
         }
-        if !is_supported_image_bytes(&first_buf) {
+        if !is_supported_image_bytes(&chunk[..filled]) {
             return Err(anyhow!(
                 "response from {final_url} is not a supported image format"
             ));
@@ -337,10 +343,10 @@ impl BingClient {
             let mut file = opts
                 .open(&part_path)
                 .with_context(|| format!("create temp image {}", part_path.display()))?;
-            file.write_all(&first_buf)
+            file.write_all(&chunk[..filled])
                 .with_context(|| format!("write temp image {}", part_path.display()))?;
 
-            let mut total_bytes = first_buf.len() as u64;
+            let mut total_bytes = filled as u64;
             loop {
                 let n = reader
                     .read(&mut chunk)
@@ -358,8 +364,8 @@ impl BingClient {
                     .with_context(|| format!("write temp image {}", part_path.display()))?;
             }
 
-            file.flush()
-                .with_context(|| format!("flush temp image {}", part_path.display()))?;
+            file.sync_data()
+                .with_context(|| format!("sync temp image {}", part_path.display()))?;
             drop(file);
             fs::rename(&part_path, target)
                 .with_context(|| format!("finalize image {}", target.display()))?;
@@ -675,44 +681,82 @@ fn dedup_by_id(items: Vec<WallpaperItem>) -> Vec<WallpaperItem> {
         .collect()
 }
 
+pub fn sanitize_display_text(raw: &str, max_chars: usize, allow_newlines: bool) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(2)));
+    for c in raw.chars() {
+        if matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        ) {
+            continue;
+        }
+        if c.is_control() {
+            if allow_newlines && c == '\n' {
+                out.push('\n');
+            } else if matches!(c, '\n' | '\r' | '\t') {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(max_chars).collect()
+    }
+}
+
+fn sanitize_bing_link(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let candidate = if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        format!("https://www.bing.com{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if crate::wallpaper::is_safe_http_url(&candidate) {
+        candidate
+    } else {
+        String::new()
+    }
+}
+
 pub fn parse_v2_wallpapers_json(raw: &str) -> Result<Vec<WallpaperItem>> {
     let parsed: V2HpImagesResponse = serde_json::from_str(raw).context("parse v2 hpimages JSON")?;
 
     let items = parsed
         .images
         .into_iter()
-        .filter(|img| !img.urlbase.trim().is_empty())
-        .map(|img| {
-            let full_date_string = if img.full_date_string.trim().is_empty() {
-                img.startdate.clone()
-            } else {
-                img.full_date_string
-            };
-            let id = make_wallpaper_id(&img.startdate, &img.urlbase);
-            let copyright_link = if img.copyrightlink.starts_with('/') {
-                format!("https://www.bing.com{}", img.copyrightlink)
-            } else {
-                img.copyrightlink
-            };
-            let quiz_link = if img.quiz.starts_with('/') {
-                format!("https://www.bing.com{}", img.quiz)
-            } else {
-                img.quiz
-            };
-            WallpaperItem {
-                id,
-                startdate: img.startdate,
-                full_date_string,
-                title: img.title,
-                headline: img.headline,
-                description: img.description,
-                copyright_text: img.copyrighttext,
-                copyright_link,
-                quiz_link,
-                urlbase: img.urlbase,
-                source_type: img.source_type,
-                local_path: None,
+        .filter_map(|img| {
+            let urlbase = img.urlbase.trim().to_string();
+            if urlbase.is_empty() || validate_download_url(&urlbase, true).is_err() {
+                return None;
             }
+            let startdate = sanitize_display_text(&img.startdate, 64, false);
+            let full_date_string = if img.full_date_string.trim().is_empty() {
+                startdate.clone()
+            } else {
+                sanitize_display_text(&img.full_date_string, 64, false)
+            };
+            let id = make_wallpaper_id(&startdate, &urlbase);
+            Some(WallpaperItem {
+                id,
+                startdate,
+                full_date_string,
+                title: sanitize_display_text(&img.title, 300, false),
+                headline: sanitize_display_text(&img.headline, 300, false),
+                description: sanitize_display_text(&img.description, 1200, true),
+                copyright_text: sanitize_display_text(&img.copyrighttext, 300, false),
+                copyright_link: sanitize_bing_link(&img.copyrightlink),
+                quiz_link: sanitize_bing_link(&img.quiz),
+                urlbase,
+                source_type: sanitize_display_text(&img.source_type, 64, false),
+                local_path: None,
+            })
         })
         .collect();
 
@@ -726,39 +770,41 @@ pub fn parse_classic_archive_json(raw: &str) -> Result<Vec<WallpaperItem>> {
     let items = parsed
         .images
         .into_iter()
-        .filter(|img| img.wp && !img.urlbase.trim().is_empty())
-        .map(|img| {
-            let full_url =
-                if img.urlbase.starts_with("http://") || img.urlbase.starts_with("https://") {
-                    img.urlbase.clone()
-                } else {
-                    format!("https://www.bing.com{}_UHD.jpg", img.urlbase)
-                };
-            let quiz_link = if img.quiz.starts_with('/') {
-                format!("https://www.bing.com{}", img.quiz)
+        .filter_map(|img| {
+            if !img.wp {
+                return None;
+            }
+            let raw_url = img.urlbase.trim();
+            if raw_url.is_empty() {
+                return None;
+            }
+            let full_url = if raw_url.starts_with("https://") || raw_url.starts_with("http://") {
+                raw_url.to_string()
+            } else if raw_url.starts_with('/') && !raw_url.starts_with("//") {
+                format!("https://www.bing.com{raw_url}_UHD.jpg")
             } else {
-                img.quiz
+                return None;
             };
-            let copyright_link = if img.copyrightlink.starts_with('/') {
-                format!("https://www.bing.com{}", img.copyrightlink)
-            } else {
-                img.copyrightlink
-            };
-            let id = make_wallpaper_id(&img.startdate, &full_url);
-            WallpaperItem {
+            if validate_download_url(&full_url, true).is_err() {
+                return None;
+            }
+            let startdate = sanitize_display_text(&img.startdate, 64, false);
+            let full_date_string = format_classic_date(&startdate);
+            let id = make_wallpaper_id(&startdate, &full_url);
+            Some(WallpaperItem {
                 id,
-                startdate: img.startdate.clone(),
-                full_date_string: format_classic_date(&img.startdate),
-                title: img.title,
+                startdate,
+                full_date_string,
+                title: sanitize_display_text(&img.title, 300, false),
                 headline: String::new(),
                 description: String::new(),
-                copyright_text: img.copyright,
-                copyright_link,
-                quiz_link,
+                copyright_text: sanitize_display_text(&img.copyright, 300, false),
+                copyright_link: sanitize_bing_link(&img.copyrightlink),
+                quiz_link: sanitize_bing_link(&img.quiz),
                 urlbase: full_url,
                 source_type: "BingImageOfTheDay".to_string(),
                 local_path: None,
-            }
+            })
         })
         .collect();
 
@@ -976,5 +1022,51 @@ mod tests {
             "file:///etc/passwd"
         );
         assert!(resolve_redirect_url("https://www.bing.com/a", "   ").is_err());
+    }
+
+    #[test]
+    fn sanitize_display_text_strips_escapes_and_bidi_controls() {
+        let dirty = "Hello\x1b]52;c;evil\x07\x1b[2J\u{202E}World\r\nLine2\0";
+        let single_line = sanitize_display_text(dirty, 300, false);
+        assert!(!single_line.contains('\x1b'));
+        assert!(!single_line.contains('\x07'));
+        assert!(!single_line.contains('\u{202E}'));
+        assert!(!single_line.contains('\0'));
+        assert!(!single_line.contains('\n'));
+        assert!(single_line.contains("Hello"));
+        assert!(single_line.contains("World"));
+
+        let multi_line = sanitize_display_text("Line1\nLine2\x1b[31m!", 300, true);
+        assert_eq!(multi_line, "Line1\nLine2[31m!");
+    }
+
+    #[test]
+    fn classic_parser_blocks_relative_host_injection_and_bad_links() {
+        let json = r#"{
+            "images": [
+                {
+                    "startdate": "20261215",
+                    "urlbase": ".evil.bing.com/x",
+                    "title": "Injected host suffix"
+                },
+                {
+                    "startdate": "20261214",
+                    "urlbase": "//evil.example.com/x",
+                    "title": "Protocol-relative external"
+                },
+                {
+                    "startdate": "20261213",
+                    "urlbase": "/th?id=OHR.Good_UHD",
+                    "copyrightlink": "javascript:alert(1)",
+                    "quiz": "https://evil.example.com/quiz",
+                    "title": "Valid image with unsafe links"
+                }
+            ]
+        }"#;
+        let items = parse_classic_archive_json(json).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Valid image with unsafe links");
+        assert_eq!(items[0].copyright_link, "");
+        assert_eq!(items[0].quiz_link, "");
     }
 }

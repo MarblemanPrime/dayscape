@@ -140,9 +140,10 @@ cargo build --release
 
 BIN_DIR="${PREFIX}/bin"
 BIN_PATH="${BIN_DIR}/dayscape"
-echo "==> Installing binary to ${BIN_PATH}..."
+echo "==> Installing binaries to ${BIN_DIR}..."
 mkdir -p "$BIN_DIR"
 install -m 755 "target/release/dayscape" "$BIN_PATH"
+install -m 755 "target/release/dayscape-tray" "${BIN_DIR}/dayscape-tray"
 
 echo "==> Installing desktop launcher and icon..."
 "$BIN_PATH" install-desktop

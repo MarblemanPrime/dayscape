@@ -37,9 +37,7 @@ static EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct ThumbJob {
     seq: u64,
-    id: String,
-    local_path: Option<PathBuf>,
-    item: Option<WallpaperItem>,
+    item: WallpaperItem,
     client: BingClient,
 }
 
@@ -48,10 +46,105 @@ struct PrefetchJob {
     client: BingClient,
 }
 
+struct PreviewFetchJob {
+    item: WallpaperItem,
+    client: BingClient,
+}
+
+struct PreviewFetchSlot {
+    pending: Option<PreviewFetchJob>,
+    active: bool,
+}
+
+/// Single-slot latest-wins downloader for uncached Home previews so rapid stepping
+/// only downloads the wallpaper the user settles on.
+#[derive(Clone)]
+struct PreviewFetcher {
+    slot: Arc<Mutex<PreviewFetchSlot>>,
+    ui_tx: Sender<UiEvent>,
+}
+
+impl PreviewFetcher {
+    fn new(ui_tx: Sender<UiEvent>) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(PreviewFetchSlot {
+                pending: None,
+                active: false,
+            })),
+            ui_tx,
+        }
+    }
+
+    fn submit(&self, job: PreviewFetchJob) {
+        let should_spawn = {
+            let mut slot = match self.slot.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            slot.pending = Some(job);
+            if slot.active {
+                false
+            } else {
+                slot.active = true;
+                true
+            }
+        };
+        if should_spawn {
+            let slot_bg = Arc::clone(&self.slot);
+            let tx = self.ui_tx.clone();
+            let spawned = thread::Builder::new()
+                .name("preview-fetch".to_string())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    loop {
+                        let job_opt = {
+                            let mut slot = match slot_bg.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            match slot.pending.take() {
+                                Some(j) => Some(j),
+                                None => {
+                                    slot.active = false;
+                                    None
+                                }
+                            }
+                        };
+                        let Some(job) = job_opt else {
+                            break;
+                        };
+                        match job.client.download_wallpaper(&job.item, &wallpapers_dir()) {
+                            Ok(path) => {
+                                let _ = tx.try_send(UiEvent::PreviewDownloaded {
+                                    id: job.item.id,
+                                    path,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.try_send(UiEvent::PreviewError {
+                                    id: job.item.id,
+                                    message: format!("{err:#}"),
+                                });
+                            }
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                let mut slot = match self.slot.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                slot.active = false;
+            }
+        }
+    }
+}
+
 struct HeroDecodeJob {
     seq: u64,
     id: String,
     path: PathBuf,
+    is_thumb: bool,
 }
 
 struct HeroDecodeSlot {
@@ -98,6 +191,7 @@ impl HeroDecoder {
             let tx = self.ui_tx.clone();
             let spawned = thread::Builder::new()
                 .name("hero-decoder".to_string())
+                .stack_size(512 * 1024)
                 .spawn(move || {
                     loop {
                         let job_opt = {
@@ -126,6 +220,7 @@ impl HeroDecoder {
                             let _ = tx.try_send(UiEvent::HeroDecoded {
                                 seq: job.seq,
                                 id: job.id,
+                                is_thumb: job.is_thumb,
                                 width: pixbuf.width(),
                                 height: pixbuf.height(),
                                 stride: pixbuf.rowstride() as usize,
@@ -182,6 +277,7 @@ enum UiEvent {
     HeroDecoded {
         seq: u64,
         id: String,
+        is_thumb: bool,
         width: i32,
         height: i32,
         stride: usize,
@@ -220,10 +316,10 @@ struct AppState {
     decoding_hero_id: Option<String>,
     thumb_pool: BoundedWorkerPool<ThumbJob>,
     prefetch_pool: BoundedWorkerPool<PrefetchJob>,
+    preview_fetcher: PreviewFetcher,
     hero_decoder: HeroDecoder,
     persister: StatePersister,
     last_self_save: Instant,
-    preview_inflight: HashSet<String>,
     prefetch_inflight: HashSet<String>,
     library_dirty: bool,
     thumb_widgets: HashMap<String, gtk4::Picture>,
@@ -322,10 +418,20 @@ fn build_and_start(
                 if job.seq != seq_ref.load(Ordering::Relaxed) {
                     return;
                 }
-                let path_opt = job.local_path.or_else(|| {
-                    job.item
-                        .and_then(|item| job.client.download_thumbnail(&item, &thumbs_dir()).ok())
-                });
+                let wp_dir = wallpapers_dir();
+                let th_dir = thumbs_dir();
+                let local_path = safe_file_stem(&job.item.id)
+                    .ok()
+                    .map(|stem| th_dir.join(format!("{stem}_thumb.jpg")))
+                    .filter(|p| is_confined_regular_file(p, &th_dir))
+                    .or_else(|| {
+                        job.item
+                            .local_path
+                            .clone()
+                            .filter(|p| is_confined_regular_file(p, &wp_dir))
+                    });
+                let path_opt =
+                    local_path.or_else(|| job.client.download_thumbnail(&job.item, &th_dir).ok());
                 let Some(path) = path_opt else {
                     return;
                 };
@@ -338,7 +444,7 @@ fn build_and_start(
                 {
                     let _ = tx.try_send(UiEvent::ThumbnailReady {
                         seq: job.seq,
-                        id: job.id,
+                        id: job.item.id,
                         width: pixbuf.width(),
                         height: pixbuf.height(),
                         stride: pixbuf.rowstride() as usize,
@@ -370,6 +476,7 @@ fn build_and_start(
         )
     };
 
+    let preview_fetcher = PreviewFetcher::new(ui_tx.clone());
     let hero_decoder = HeroDecoder::new(Arc::clone(&hero_decode_seq), ui_tx.clone());
     let persister = StatePersister::with_hook(Some(Arc::new(daemon::notify_daemon_reload)));
 
@@ -401,10 +508,10 @@ fn build_and_start(
         decoding_hero_id: None,
         thumb_pool,
         prefetch_pool,
+        preview_fetcher,
         hero_decoder,
         persister,
         last_self_save: Instant::now() - Duration::from_secs(10),
-        preview_inflight: HashSet::new(),
         prefetch_inflight: HashSet::new(),
         library_dirty: true,
         thumb_widgets: HashMap::new(),
@@ -480,8 +587,8 @@ fn build_and_start(
         });
     }
 
-    // Initial background fetch
-    let auto_apply_on_start = state.borrow().config.daily_refresh;
+    // Initial background fetch (skip duplicate auto-apply when the tray daemon already handles it)
+    let auto_apply_on_start = state.borrow().config.daily_refresh && !daemon::is_daemon_running();
     trigger_fetch_wallpapers(&state, &ui_tx, auto_apply_on_start);
 
     GuiSession { refs, state, ui_tx }
@@ -1149,7 +1256,6 @@ fn handle_ui_event(
         UiEvent::PreviewDownloaded { id, path } => {
             let is_current = {
                 let mut st = state.borrow_mut();
-                st.preview_inflight.remove(&id);
                 let updated_item = if let Some(item) = st.wallpapers.iter_mut().find(|w| w.id == id)
                 {
                     item.local_path = Some(path.clone());
@@ -1171,8 +1277,7 @@ fn handle_ui_event(
         }
         UiEvent::PreviewError { id, message } => {
             let is_current = {
-                let mut st = state.borrow_mut();
-                st.preview_inflight.remove(&id);
+                let st = state.borrow();
                 current_wallpaper(&st).map(|c| c.id == id).unwrap_or(false)
             };
             if is_current {
@@ -1222,6 +1327,7 @@ fn handle_ui_event(
         UiEvent::HeroDecoded {
             seq,
             id,
+            is_thumb,
             width,
             height,
             stride,
@@ -1232,8 +1338,9 @@ fn handle_ui_event(
                 let mut st = state.borrow_mut();
                 let ok = seq == st.hero_decode_seq.load(Ordering::Relaxed)
                     && refs.window.is_visible()
-                    && current_wallpaper(&st).map(|c| c.id == id).unwrap_or(false);
-                if ok {
+                    && current_wallpaper(&st).map(|c| c.id == id).unwrap_or(false)
+                    && (!is_thumb || st.displayed_hero_id.as_deref() != Some(id.as_str()));
+                if ok && !is_thumb {
                     st.displayed_hero_id = Some(id);
                     st.decoding_hero_id = None;
                 }
@@ -1502,7 +1609,8 @@ fn save_current_copy(refs: &UiRefs, state: &Rc<RefCell<AppState>>, ui_tx: &Sende
     let Some(item) = current_wallpaper(&state.borrow()) else {
         return;
     };
-    let suggested = format!("{}.jpg", item.id);
+    let stem = safe_file_stem(&item.id).unwrap_or_else(|_| "dayscape_wallpaper".to_string());
+    let suggested = format!("{stem}.jpg");
     let dialog = gtk4::FileDialog::builder()
         .title("Save Wallpaper Copy")
         .initial_name(&suggested)
@@ -1549,6 +1657,11 @@ fn save_current_copy(refs: &UiRefs, state: &Rc<RefCell<AppState>>, ui_tx: &Sende
                     io::copy(&mut src_file, &mut dst_file)?;
                     dst_file.sync_all()?;
                     drop(dst_file);
+                    if let Ok(meta) = fs::symlink_metadata(&dest)
+                        && meta.file_type().is_symlink()
+                    {
+                        anyhow::bail!("refusing to overwrite symlink {}", dest.display());
+                    }
                     fs::rename(&part, &dest)?;
                     Ok(())
                 })();
@@ -1571,7 +1684,7 @@ fn render_home(refs: &UiRefs, state: &Rc<RefCell<AppState>>, ui_tx: &Sender<UiEv
 fn render_home_inner(
     refs: &UiRefs,
     state: &Rc<RefCell<AppState>>,
-    ui_tx: &Sender<UiEvent>,
+    _ui_tx: &Sender<UiEvent>,
     skip_preview_download: bool,
 ) {
     let (item_opt, idx, total, active_id) = {
@@ -1703,24 +1816,11 @@ fn render_home_inner(
         refs.hero_spinner.set_visible(true);
         refs.hero_spinner.start();
 
-        let should_spawn = state.borrow_mut().preview_inflight.insert(item.id.clone());
-        if should_spawn {
-            let client = state.borrow().client.clone();
-            let tx = ui_tx.clone();
-            thread::spawn(
-                move || match client.download_wallpaper(&item, &wallpapers_dir()) {
-                    Ok(path) => {
-                        let _ = tx.try_send(UiEvent::PreviewDownloaded { id: item.id, path });
-                    }
-                    Err(err) => {
-                        let _ = tx.try_send(UiEvent::PreviewError {
-                            id: item.id,
-                            message: format!("{err:#}"),
-                        });
-                    }
-                },
-            );
-        }
+        let (fetcher, client) = {
+            let st = state.borrow();
+            (st.preview_fetcher.clone(), st.client.clone())
+        };
+        fetcher.submit(PreviewFetchJob { item, client });
     }
 }
 
@@ -1825,33 +1925,14 @@ fn render_library(refs: &UiRefs, state: &Rc<RefCell<AppState>>, ui_tx: &Sender<U
             });
         }
 
-        // Offload ALL thumbnail loading and 4K downscaling to the scale-to-zero worker pool.
-        let wp_dir = wallpapers_dir();
-        let th_dir = thumbs_dir();
-        let local_path = safe_file_stem(&item.id)
-            .ok()
-            .map(|stem| th_dir.join(format!("{stem}_thumb.jpg")))
-            .filter(|p| is_confined_regular_file(p, &th_dir))
-            .or_else(|| {
-                item.local_path
-                    .clone()
-                    .filter(|p| is_confined_regular_file(p, &wp_dir))
-            });
+        // Offload ALL thumbnail filesystem checks, downloads, and 4K downscaling to the worker pool.
         state
             .borrow_mut()
             .thumb_widgets
             .insert(item.id.clone(), pic);
-        let id = item.id.clone();
-        let remote_item = if local_path.is_none() {
-            Some(item)
-        } else {
-            None
-        };
         thumb_pool.submit(ThumbJob {
             seq,
-            id,
-            local_path,
-            item: remote_item,
+            item,
             client: client.clone(),
         });
     }
@@ -1949,6 +2030,7 @@ fn request_hero_decode(refs: &UiRefs, state: &Rc<RefCell<AppState>>, item_id: &s
                 seq,
                 id: item_id.to_string(),
                 path: path.to_path_buf(),
+                is_thumb,
             },
         )
     };

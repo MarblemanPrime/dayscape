@@ -1,24 +1,25 @@
 use crate::api::{BingClient, WallpaperItem, compute_next_index, safe_file_stem};
 use crate::config::{
-    APP_NAME, Config, config_dir, ensure_app_dirs, ensure_private_dir, thumbs_dir, wallpapers_dir,
+    APP_NAME, Config, config_dir, current_euid, ensure_app_dirs, ensure_private_dir,
+    resolve_trusted_sibling_exe, thumbs_dir, wallpapers_dir,
 };
 use crate::storage::{
     BoundedWorkerPool, LibraryStore, StatePersister, is_confined_regular_file,
     prune_orphaned_thumbnails, prune_wallpaper_files,
 };
 use crate::tray::{TrayCommand, TrayController, TrayState, spawn_tray};
-use crate::wallpaper::{apply_wallpaper, open_url};
-use anyhow::{Context, Result};
+use crate::wallpaper::{apply_wallpaper_headless, open_url};
+use anyhow::{Context, Result, anyhow};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,15 +64,40 @@ pub fn control_socket_path() -> PathBuf {
     }
     if let Ok(runtime) = env::var("XDG_RUNTIME_DIR")
         && !runtime.trim().is_empty()
+        && is_trusted_runtime_dir(Path::new(&runtime))
     {
         return PathBuf::from(runtime).join(APP_NAME).join("control.sock");
     }
     config_dir().join("control.sock")
 }
 
-pub fn send_daemon_command(cmd: &str) -> bool {
-    let sock_path = control_socket_path();
-    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+fn is_trusted_runtime_dir(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o022 != 0 {
+            return false;
+        }
+        if let Some(euid) = current_euid()
+            && meta.uid() != euid
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn send_daemon_command_to(sock_path: &Path, cmd: &str) -> bool {
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -88,6 +114,10 @@ pub fn send_daemon_command(cmd: &str) -> bool {
     line.starts_with("OK")
 }
 
+pub fn send_daemon_command(cmd: &str) -> bool {
+    send_daemon_command_to(&control_socket_path(), cmd)
+}
+
 pub fn is_daemon_running() -> bool {
     send_daemon_command("PING")
 }
@@ -100,16 +130,17 @@ pub fn notify_daemon_quit() {
     let _ = send_daemon_command("QUIT");
 }
 
-/// Runs the headless system tray daemon (zero GTK4/libadwaita/Vulkan initialization).
+/// Runs the headless system tray daemon (zero GTK4/libadwaita/Vulkan/GLib initialization).
 pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
     ensure_app_dirs()?;
-    if is_daemon_running() {
+    let sock_path = control_socket_path();
+    let Some(listener) = acquire_control_socket(&sock_path)? else {
         return Ok(());
-    }
+    };
 
     let mut config = Config::load().unwrap_or_default();
     let mut library = LibraryStore::load().unwrap_or_default();
-    let client = BingClient::new();
+    let client = BingClient::new_daemon();
     let persister = StatePersister::new();
 
     let mut wallpapers = library.list_downloaded();
@@ -121,15 +152,18 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
 
     let initial_tray_state = build_tray_state(&config, &wallpapers, current_index);
 
-    let (tray_tx, tray_rx) = async_channel::bounded::<TrayCommand>(32);
-    let Some(tray) = spawn_tray(initial_tray_state, tray_tx, assume_sni_available) else {
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<DaemonEvent>(64);
+    let tray_sink = {
+        let tx = ev_tx.clone();
+        Arc::new(move |cmd: TrayCommand| {
+            let _ = tx.try_send(DaemonEvent::Tray(cmd));
+        })
+    };
+    let Some(tray) = spawn_tray(initial_tray_state, tray_sink, assume_sni_available) else {
+        let _ = fs::remove_file(&sock_path);
         return Ok(());
     };
 
-    let sock_path = control_socket_path();
-    let listener = bind_control_socket(&sock_path)?;
-
-    let (ev_tx, ev_rx) = mpsc::sync_channel::<DaemonEvent>(64);
     let shutdown = Arc::new(AtomicBool::new(false));
 
     // Scale-to-zero background pool for adjacent wallpaper prefetching.
@@ -149,26 +183,13 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
         )
     };
 
-    // Bridge ksni tray commands into the daemon event loop.
-    {
-        let tx = ev_tx.clone();
-        let _ = thread::Builder::new()
-            .name("tray-bridge".to_string())
-            .spawn(move || {
-                while let Ok(cmd) = tray_rx.recv_blocking() {
-                    if tx.send(DaemonEvent::Tray(cmd)).is_err() {
-                        break;
-                    }
-                }
-            });
-    }
-
     // Unix socket IPC listener thread (PING / RELOAD / QUIT).
     {
         let tx = ev_tx.clone();
         let stop = Arc::clone(&shutdown);
         let _ = thread::Builder::new()
             .name("daemon-ipc".to_string())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 for incoming in listener.incoming() {
                     if stop.load(Ordering::Relaxed) {
@@ -186,37 +207,27 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                     let mut reader = BufReader::new(cloned.take(64));
                     let _ = reader.read_line(&mut line);
                     let cmd = line.trim();
-                    let _ = stream.write_all(b"OK\n");
-                    let _ = stream.flush();
                     match cmd {
+                        "PING" => {
+                            let _ = stream.write_all(b"OK\n");
+                            let _ = stream.flush();
+                        }
                         "RELOAD" => {
+                            let _ = stream.write_all(b"OK\n");
+                            let _ = stream.flush();
                             let _ = tx.try_send(DaemonEvent::IpcReload);
                         }
                         "QUIT" => {
+                            let _ = stream.write_all(b"OK\n");
+                            let _ = stream.flush();
                             let _ = tx.send(DaemonEvent::IpcQuit);
                             break;
                         }
-                        _ => {}
-                    }
-                }
-            });
-    }
-
-    // Periodic daily refresh check ticker (wakes every 60s).
-    {
-        let tx = ev_tx.clone();
-        let stop = Arc::clone(&shutdown);
-        let _ = thread::Builder::new()
-            .name("daemon-tick".to_string())
-            .spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    for _ in 0..60 {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
+                        _ => {
+                            let _ = stream.write_all(b"ERR\n");
+                            let _ = stream.flush();
                         }
-                        thread::sleep(Duration::from_secs(1));
                     }
-                    let _ = tx.try_send(DaemonEvent::Tick);
                 }
             });
     }
@@ -226,6 +237,7 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
     let mut pending_apply_id: Option<String> = None;
     let mut prefetch_inflight: HashSet<String> = HashSet::new();
     let mut last_tick_check = Instant::now();
+    let mut gui_child: Option<(Child, Instant)> = None;
 
     // Initial background feed fetch.
     spawn_fetch(
@@ -236,10 +248,32 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
         &ev_tx,
     );
 
-    while let Ok(ev) = ev_rx.recv() {
+    loop {
+        let ev = if config.daily_refresh {
+            let interval = Duration::from_secs(config.refresh_check_minutes.max(5) * 60);
+            let elapsed = last_tick_check.elapsed();
+            if elapsed >= interval {
+                DaemonEvent::Tick
+            } else {
+                match ev_rx.recv_timeout(interval - elapsed) {
+                    Ok(ev) => ev,
+                    Err(RecvTimeoutError::Timeout) => DaemonEvent::Tick,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        } else {
+            match ev_rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
+            }
+        };
+
+        // Reap finished GUI subprocesses without spawning reaper threads.
+        reap_gui_child(&mut gui_child);
+
         match ev {
             DaemonEvent::Tray(TrayCommand::ShowWindow(token)) => {
-                spawn_gui_window(token.as_deref());
+                spawn_gui_window(token.as_deref(), &mut gui_child);
             }
             DaemonEvent::Tray(TrayCommand::NextWallpaper) => {
                 handle_step(
@@ -310,12 +344,9 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                 }
             }
             DaemonEvent::Tick => {
-                let interval = Duration::from_secs(config.refresh_check_minutes.max(5) * 60);
-                if last_tick_check.elapsed() >= interval {
-                    last_tick_check = Instant::now();
-                    if config.daily_refresh {
-                        spawn_fetch(&mut request_seq, &client, &config.market, true, &ev_tx);
-                    }
+                last_tick_check = Instant::now();
+                if config.daily_refresh {
+                    spawn_fetch(&mut request_seq, &client, &config.market, true, &ev_tx);
                 }
             }
             DaemonEvent::Fetched {
@@ -411,6 +442,7 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                 let keep = path.clone();
                 let _ = thread::Builder::new()
                     .name("daemon-prune".to_string())
+                    .stack_size(256 * 1024)
                     .spawn(move || {
                         let _ = prune_wallpaper_files(&wallpapers_dir(), max_cached, Some(&keep));
                         let _ = prune_orphaned_thumbnails(&thumbs_dir(), &keep_ids);
@@ -452,22 +484,59 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
     Ok(())
 }
 
-fn bind_control_socket(sock_path: &Path) -> Result<UnixListener> {
-    if let Some(parent) = sock_path.parent() {
-        ensure_private_dir(parent)
-            .with_context(|| format!("create socket dir {}", parent.display()))?;
-    }
-    if sock_path.exists() {
-        let _ = fs::remove_file(sock_path);
-    }
-    let listener = UnixListener::bind(sock_path)
-        .with_context(|| format!("bind control socket {}", sock_path.display()))?;
+fn set_socket_permissions(sock_path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600));
     }
-    Ok(listener)
+}
+
+fn acquire_control_socket(sock_path: &Path) -> Result<Option<UnixListener>> {
+    if let Some(parent) = sock_path.parent()
+        && !parent.as_os_str().is_empty()
+        && parent != Path::new(".")
+    {
+        ensure_private_dir(parent)
+            .with_context(|| format!("create socket dir {}", parent.display()))?;
+    }
+    match UnixListener::bind(sock_path) {
+        Ok(listener) => {
+            set_socket_permissions(sock_path);
+            Ok(Some(listener))
+        }
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+            if send_daemon_command_to(sock_path, "PING") {
+                return Ok(None);
+            }
+            if let Ok(meta) = fs::symlink_metadata(sock_path) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    if !meta.file_type().is_socket() {
+                        return Err(anyhow!(
+                            "refusing to remove non-socket file at {}",
+                            sock_path.display()
+                        ));
+                    }
+                }
+                fs::remove_file(sock_path)
+                    .with_context(|| format!("remove stale socket {}", sock_path.display()))?;
+            }
+            match UnixListener::bind(sock_path) {
+                Ok(listener) => {
+                    set_socket_permissions(sock_path);
+                    Ok(Some(listener))
+                }
+                Err(retry_err) if retry_err.kind() == io::ErrorKind::AddrInUse => Ok(None),
+                Err(retry_err) => Err(retry_err)
+                    .with_context(|| format!("bind control socket {}", sock_path.display())),
+            }
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("bind control socket {}", sock_path.display()))
+        }
+    }
 }
 
 fn build_tray_state(config: &Config, wallpapers: &[WallpaperItem], idx: usize) -> TrayState {
@@ -486,8 +555,23 @@ fn build_tray_state(config: &Config, wallpapers: &[WallpaperItem], idx: usize) -
     }
 }
 
-fn spawn_gui_window(activation_token: Option<&str>) {
-    let Ok(exe) = env::current_exe() else {
+fn reap_gui_child(gui_child: &mut Option<(Child, Instant)>) {
+    if let Some((child, _)) = gui_child.as_mut()
+        && matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+    {
+        *gui_child = None;
+    }
+}
+
+fn spawn_gui_window(activation_token: Option<&str>, gui_child: &mut Option<(Child, Instant)>) {
+    reap_gui_child(gui_child);
+    if let Some((_, started)) = gui_child.as_ref()
+        && started.elapsed() < Duration::from_millis(1500)
+    {
+        return;
+    }
+    let Some(exe) = resolve_trusted_sibling_exe("dayscape").or_else(|| env::current_exe().ok())
+    else {
         return;
     };
     let mut cmd = Command::new(exe);
@@ -501,12 +585,8 @@ fn spawn_gui_window(activation_token: Option<&str>) {
         cmd.env("XDG_ACTIVATION_TOKEN", tok);
         cmd.env("DESKTOP_STARTUP_ID", tok);
     }
-    if let Ok(mut child) = cmd.spawn() {
-        let _ = thread::Builder::new()
-            .name("gui-reaper".to_string())
-            .spawn(move || {
-                let _ = child.wait();
-            });
+    if let Ok(child) = cmd.spawn() {
+        *gui_child = Some((child, Instant::now()));
     }
 }
 
@@ -538,6 +618,7 @@ fn spawn_fetch(
     let tx = ev_tx.clone();
     let _ = thread::Builder::new()
         .name("daemon-fetch".to_string())
+        .stack_size(256 * 1024)
         .spawn(move || {
             if let Ok(items) = c.fetch_wallpapers(&mkt) {
                 let _ = tx.try_send(DaemonEvent::Fetched {
@@ -627,6 +708,7 @@ fn spawn_apply(
     let tx = ev_tx.clone();
     let _ = thread::Builder::new()
         .name("daemon-apply".to_string())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let path_res = match cached {
                 Some(p) if p.is_file() => Ok(p),
@@ -637,7 +719,7 @@ fn spawn_apply(
                     if my_seq != seq_ref.load(Ordering::SeqCst) {
                         return;
                     }
-                    match apply_wallpaper(&path, fit, lock_screen) {
+                    match apply_wallpaper_headless(&path, fit, lock_screen) {
                         Ok(()) => {
                             let _ = tx.try_send(DaemonEvent::Applied {
                                 seq: my_seq,
@@ -708,7 +790,9 @@ mod tests {
             nanos
         ));
         let sock_path = dir.join("control.sock");
-        let listener = bind_control_socket(&sock_path).expect("bind test socket");
+        let listener = acquire_control_socket(&sock_path)
+            .expect("bind test socket")
+            .expect("should acquire socket");
 
         let server = thread::spawn(move || {
             for incoming in listener.incoming() {
@@ -725,19 +809,25 @@ mod tests {
             }
         });
 
-        let send_to = |cmd: &str| -> bool {
-            let mut stream = UnixStream::connect(&sock_path).unwrap();
-            stream.write_all(format!("{cmd}\n").as_bytes()).unwrap();
-            let mut reply = String::new();
-            BufReader::new(stream.take(64))
-                .read_line(&mut reply)
-                .unwrap();
-            reply.starts_with("OK")
-        };
+        let send_to = |cmd: &str| -> bool { send_daemon_command_to(&sock_path, cmd) };
 
+        // While live server is listening, a second acquire must return Ok(None) without unlinking.
+        assert!(acquire_control_socket(&sock_path).unwrap().is_none());
         assert!(send_to("PING"));
         assert!(send_to("QUIT"));
         server.join().unwrap();
+
+        // After server exits, stale socket should be replaced cleanly.
+        let reacquired = acquire_control_socket(&sock_path)
+            .expect("reacquire stale socket")
+            .expect("should bind after stale removal");
+        drop(reacquired);
+
+        // Regular file at socket path must be rejected without removal.
+        let regular_path = dir.join("not_a_socket");
+        fs::write(&regular_path, b"keep").unwrap();
+        assert!(acquire_control_socket(&regular_path).is_err());
+        assert!(regular_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

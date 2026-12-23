@@ -14,8 +14,10 @@ Dayscape automatically fetches the daily Bing Image of the Day in UHD directly o
 ## Features
 
 - **Daily UHD Wallpapers**: Fetches Bing Image of the Day in UHD (with automatic fallback to `HPImageArchive.aspx`), respects Bing's downloadable wallpaper (`wp`) flag, validates HTTPS/CDN allowlists on every redirect, and checks image magic bytes.
-- **Headless System Tray Daemon (`ksni`) + On-Demand GUI**:
-  - `dayscape --minimized` runs as a lightweight pure-Rust tray daemon with **zero GTK4/libadwaita/Vulkan initialization** and spawns the GUI window only when opened; closing the window reclaims 100% of GUI memory immediately.
+- **Pure-Rust Headless Tray Daemon (`dayscape-tray`) + On-Demand GUI**:
+  - `dayscape --minimized` (or `dayscape-tray` directly) runs as a pure-Rust `ksni` + `ureq` tray daemon with **zero GTK4/libadwaita/Vulkan/GLib linked or loaded**, zero idle polling timers, and zero retained TLS buffers.
+  - Spawns the GUI window (`dayscape --window`) only when opened; closing the window reclaims 100% of GUI memory immediately.
+  - Can also be built headless without GTK4/libadwaita via `cargo build --release --no-default-features`.
   - Instant menu opening on left-click (`ItemIsMenu = true`, no double-click delay on GNOME/Ubuntu AppIndicator).
   - Middle-click opens the main window; non-blocking coalesced D-Bus updates keep interactions snappy.
   - Quick actions for **Next Wallpaper**, **Previous Wallpaper**, **Refresh Now**, **Learn More About This Photo**, **Daily Auto-Refresh**, and **Quit**.
@@ -112,6 +114,9 @@ dayscape status
 
 # Install desktop launcher (.desktop) and SVG icon into ~/.local/share
 dayscape install-desktop
+
+# Stop the background system tray daemon if running
+dayscape quit
 ```
 
 ## Development & Testing

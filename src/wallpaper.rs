@@ -1,19 +1,22 @@
 use crate::config::{APP_NAME, FitMode};
 use anyhow::{Context, Result, anyhow};
+#[cfg(feature = "gui")]
 use gtk4::gio;
+#[cfg(feature = "gui")]
 use gtk4::gio::prelude::SettingsExt;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static WP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static WAYLAND_BG_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopEnv {
@@ -168,6 +171,17 @@ pub fn path_to_file_uri(path: &Path) -> String {
     uri
 }
 
+/// Applies the wallpaper without touching GLib/GIO (suitable for the pure-Rust tray daemon).
+pub fn apply_wallpaper_headless(path: &Path, fit: FitMode, set_lock_screen: bool) -> Result<()> {
+    if !path.is_file() {
+        return Err(anyhow!("wallpaper file does not exist: {}", path.display()));
+    }
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let uri = path_to_file_uri(&abs);
+    let de = detect_desktop_env();
+    apply_wallpaper_for_de(de, &abs, &uri, fit, set_lock_screen, false)
+}
+
 pub fn apply_wallpaper(path: &Path, fit: FitMode, set_lock_screen: bool) -> Result<()> {
     if !path.is_file() {
         return Err(anyhow!("wallpaper file does not exist: {}", path.display()));
@@ -175,41 +189,109 @@ pub fn apply_wallpaper(path: &Path, fit: FitMode, set_lock_screen: bool) -> Resu
     let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let uri = path_to_file_uri(&abs);
     let de = detect_desktop_env();
+    apply_wallpaper_for_de(de, &abs, &uri, fit, set_lock_screen, cfg!(feature = "gui"))
+}
 
+fn apply_wallpaper_for_de(
+    de: DesktopEnv,
+    abs: &Path,
+    uri: &str,
+    fit: FitMode,
+    set_lock_screen: bool,
+    prefer_gio: bool,
+) -> Result<()> {
     match de {
-        DesktopEnv::Gnome => apply_gnome(&uri, fit, set_lock_screen),
-        DesktopEnv::Kde => apply_kde(&abs),
-        DesktopEnv::Xfce => apply_xfce(&abs, fit),
-        DesktopEnv::Cinnamon => apply_cinnamon(&uri, fit),
-        DesktopEnv::Mate => apply_mate(&abs, fit),
-        DesktopEnv::Cosmic => apply_cosmic(&abs, fit),
-        DesktopEnv::Lxqt => apply_lxqt(&abs, fit),
-        DesktopEnv::Lxde => apply_lxde(&abs, fit),
-        DesktopEnv::Deepin => apply_deepin(&abs, &uri, fit),
-        DesktopEnv::Hyprland | DesktopEnv::Sway | DesktopEnv::GenericWayland => {
-            apply_wayland_compositor(&abs, fit, de)
+        DesktopEnv::Gnome => {
+            #[cfg(feature = "gui")]
+            if prefer_gio && let Some(Ok(())) = apply_gnome_gio(uri, fit, set_lock_screen) {
+                return Ok(());
+            }
+            #[cfg(not(feature = "gui"))]
+            let _ = prefer_gio;
+            apply_gnome_cli(uri, fit, set_lock_screen)
         }
-        DesktopEnv::GenericX11 => apply_generic_x11(&abs, fit),
+        DesktopEnv::Kde => apply_kde(abs),
+        DesktopEnv::Xfce => apply_xfce(abs, fit),
+        DesktopEnv::Cinnamon => apply_cinnamon(uri, fit),
+        DesktopEnv::Mate => apply_mate(abs, fit),
+        DesktopEnv::Cosmic => apply_cosmic(abs, fit),
+        DesktopEnv::Lxqt => apply_lxqt(abs, fit),
+        DesktopEnv::Lxde => apply_lxde(abs, fit),
+        DesktopEnv::Deepin => apply_deepin(abs, uri, fit),
+        DesktopEnv::Hyprland | DesktopEnv::Sway | DesktopEnv::GenericWayland => {
+            apply_wayland_compositor(abs, fit, de)
+        }
+        DesktopEnv::GenericX11 => apply_generic_x11(abs, fit),
     }
 }
 
-fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
-    let output = Command::new(program)
+fn run_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    capture_stdout: bool,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut child = Command::new(program)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("execute `{program}`"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 5u64;
+    let status = loop {
+        match child
+            .try_wait()
+            .with_context(|| format!("wait for `{program}`"))?
+        {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(anyhow!(
+                        "`{program}` timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms * 2).min(50);
+            }
+        }
+    };
+
+    let mut stdout_buf = Vec::new();
+    if capture_stdout && let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut stdout_buf);
+    }
+
+    if !status.success() {
+        let mut stderr_buf = Vec::new();
+        if let Some(stderr) = child.stderr.take() {
+            let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
+        }
+        let stderr = String::from_utf8_lossy(&stderr_buf);
         return Err(anyhow!(
-            "`{program} {}` exited with {}: {}",
+            "`{program} {}` exited with {status}: {}",
             args.join(" "),
-            output.status,
             stderr.trim()
         ));
     }
+    Ok(stdout_buf)
+}
+
+fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
+    let _ = run_cmd_with_timeout(program, args, false, CMD_TIMEOUT)?;
     Ok(())
 }
 
+#[cfg(feature = "gui")]
 fn apply_gnome_gio(uri: &str, fit: FitMode, set_lock_screen: bool) -> Option<Result<()>> {
     let source = gio::SettingsSchemaSource::default()?;
     let bg_schema = source.lookup("org.gnome.desktop.background", true)?;
@@ -240,10 +322,7 @@ fn apply_gnome_gio(uri: &str, fit: FitMode, set_lock_screen: bool) -> Option<Res
     Some(res)
 }
 
-fn apply_gnome(uri: &str, fit: FitMode, set_lock_screen: bool) -> Result<()> {
-    if let Some(Ok(())) = apply_gnome_gio(uri, fit, set_lock_screen) {
-        return Ok(());
-    }
+fn apply_gnome_cli(uri: &str, fit: FitMode, set_lock_screen: bool) -> Result<()> {
     run_cmd(
         "gsettings",
         &["set", "org.gnome.desktop.background", "picture-uri", uri],
@@ -354,14 +433,14 @@ pub fn xfce_image_style(fit: FitMode) -> &'static str {
 
 fn apply_xfce(path: &Path, fit: FitMode) -> Result<()> {
     let p = path.to_string_lossy();
-    let out = Command::new("xfconf-query")
-        .args(["-c", "xfce4-desktop", "-l"])
-        .output()
-        .context("list xfce4-desktop properties")?;
-    if !out.status.success() {
-        return Err(anyhow!("xfconf-query list failed"));
-    }
-    let props = String::from_utf8_lossy(&out.stdout);
+    let stdout = run_cmd_with_timeout(
+        "xfconf-query",
+        &["-c", "xfce4-desktop", "-l"],
+        true,
+        CMD_TIMEOUT,
+    )
+    .context("list xfce4-desktop properties")?;
+    let props = String::from_utf8_lossy(&stdout);
     let style = xfce_image_style(fit);
     let mut set_any = false;
     for prop in props.lines() {
@@ -764,7 +843,12 @@ pub fn install_desktop_integration() -> Result<(PathBuf, PathBuf)> {
 }
 
 pub fn shell_quote_exec(path: &Path) -> String {
-    let s = path.to_string_lossy();
+    let cleaned: String = path
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let s = cleaned.replace('%', "%%");
     let needs_quoting = s.is_empty()
         || s.chars().any(|c| {
             c.is_whitespace()
@@ -788,7 +872,7 @@ pub fn shell_quote_exec(path: &Path) -> String {
                 )
         });
     if !needs_quoting {
-        return s.into_owned();
+        return s;
     }
     let mut out = String::with_capacity(s.len() + 4);
     out.push('"');
@@ -985,6 +1069,10 @@ mod tests {
         assert_eq!(
             shell_quote_exec(Path::new("/tmp/my $app\"dir/bin")),
             "\"/tmp/my \\$app\\\"dir/bin\""
+        );
+        assert_eq!(
+            shell_quote_exec(Path::new("/tmp/100%/bin\nExec=evil\r")),
+            "/tmp/100%%/binExec=evil"
         );
     }
 }

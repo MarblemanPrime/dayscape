@@ -12,6 +12,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static STORE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_LIBRARY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LIBRARY_ENTRIES: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEntry {
@@ -33,14 +35,12 @@ impl LibraryStore {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        let Some(raw) = crate::config::read_bounded_regular_file(path, MAX_LIBRARY_BYTES)? else {
             return Ok(Self {
                 path: path.to_path_buf(),
                 entries: Vec::new(),
             });
-        }
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("read library index {}", path.display()))?;
+        };
         let mut store: Self = serde_json::from_str(&raw)
             .with_context(|| format!("parse library index {}", path.display()))?;
         store.path = path.to_path_buf();
@@ -51,12 +51,19 @@ impl LibraryStore {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+            && parent != Path::new(".")
+        {
+            crate::config::ensure_private_dir(parent)
                 .with_context(|| format!("create library dir {}", parent.display()))?;
         }
         let json = serde_json::to_string_pretty(self).context("serialize library index")?;
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let seq = STORE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".library.{}.{seq}.json.tmp", std::process::id()));
 
@@ -73,8 +80,8 @@ impl LibraryStore {
                 .with_context(|| format!("create temp library {}", tmp.display()))?;
             file.write_all(json.as_bytes())
                 .with_context(|| format!("write temp library {}", tmp.display()))?;
-            file.flush()
-                .with_context(|| format!("flush temp library {}", tmp.display()))?;
+            file.sync_data()
+                .with_context(|| format!("sync temp library {}", tmp.display()))?;
             drop(file);
             fs::rename(&tmp, &self.path)
                 .with_context(|| format!("finalize library {}", self.path.display()))?;
@@ -108,6 +115,11 @@ impl LibraryStore {
                 item: stored_item,
                 saved_at_epoch: now,
             });
+            if self.entries.len() > MAX_LIBRARY_ENTRIES {
+                self.entries.sort_by_key(|e| e.saved_at_epoch);
+                let excess = self.entries.len() - MAX_LIBRARY_ENTRIES;
+                self.entries.drain(0..excess);
+            }
         }
     }
 
@@ -505,6 +517,7 @@ impl StatePersister {
         let on_saved = self.on_saved.clone();
         let spawned = thread::Builder::new()
             .name("state-persist".to_string())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 let (lock, cvar) = &*shared;
                 loop {
@@ -667,6 +680,7 @@ impl<J: Send + 'static> BoundedWorkerPool<J> {
             let idle_timeout = self.idle_timeout;
             let spawned = thread::Builder::new()
                 .name(self.name.to_string())
+                .stack_size(512 * 1024)
                 .spawn(move || {
                     let (lock, cvar) = &*shared;
                     loop {

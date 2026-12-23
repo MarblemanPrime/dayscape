@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=@BIN_PATH@ apply
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target

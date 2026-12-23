@@ -1,4 +1,3 @@
-use async_channel::Sender;
 use ksni::blocking::TrayMethods;
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use std::env;
@@ -7,6 +6,8 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 
 static TRAY_ICON: LazyLock<Icon> = LazyLock::new(build_tray_icon_32);
+
+pub type TraySink = Arc<dyn Fn(TrayCommand) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
@@ -29,12 +30,12 @@ pub struct TrayState {
 
 pub struct DayscapeTray {
     pub state: TrayState,
-    tx: Sender<TrayCommand>,
+    sink: TraySink,
 }
 
 impl DayscapeTray {
     fn send(&self, cmd: TrayCommand) {
-        let _ = self.tx.try_send(cmd);
+        (self.sink)(cmd);
     }
 }
 
@@ -231,13 +232,13 @@ impl Drop for TrayController {
 
 pub fn spawn_tray(
     initial: TrayState,
-    tx: Sender<TrayCommand>,
+    sink: TraySink,
     assume_sni_available: bool,
 ) -> Option<TrayController> {
     let in_sandbox = is_running_in_sandbox();
     let tray = DayscapeTray {
         state: initial.clone(),
-        tx,
+        sink,
     };
     match tray
         .disable_dbus_name(in_sandbox)
@@ -249,6 +250,7 @@ pub fn spawn_tray(
             let slot_bg = Arc::clone(&slot);
             let _ = thread::Builder::new()
                 .name("tray-updater".to_string())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     let (lock, cvar) = &*slot_bg;
                     loop {

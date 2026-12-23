@@ -3,16 +3,22 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand};
 use dayscape::api::{BingClient, compute_next_index};
-use dayscape::config::{Config, config_path, ensure_app_dirs, wallpapers_dir};
+use dayscape::config::{
+    Config, config_path, ensure_app_dirs, is_valid_market_code, resolve_trusted_sibling_exe,
+    wallpapers_dir,
+};
 use dayscape::daemon;
 use dayscape::storage::LibraryStore;
+#[cfg(feature = "gui")]
 use dayscape::ui;
 use dayscape::wallpaper::{
     apply_wallpaper, detect_desktop_env, detect_distro_name, detect_session_type,
     install_desktop_integration, is_autostart_enabled,
 };
 use std::env;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(feature = "gui")]
+use std::process::Stdio;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -49,6 +55,8 @@ enum Commands {
     Status,
     /// Install .desktop entry and SVG icon into ~/.local/share
     InstallDesktop,
+    /// Stop the background system tray daemon if running
+    Quit,
 }
 
 #[derive(Debug, Args)]
@@ -73,27 +81,60 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        None if cli.minimized => daemon::run_daemon(true),
-        None if cli.daemon => daemon::run_daemon(false),
-        None if cli.window => ui::run_window(),
-        None => {
-            if !daemon::is_daemon_running()
-                && let Ok(exe) = env::current_exe()
+        None if cli.minimized => {
+            #[cfg(unix)]
+            if let Some(tray_exe) = resolve_trusted_sibling_exe("dayscape-tray")
+                && env::current_exe().ok().as_deref() != Some(tray_exe.as_path())
             {
-                let _ = Command::new(exe)
-                    .arg("--daemon")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                use std::os::unix::process::CommandExt;
+                let _ = Command::new(&tray_exe).exec();
             }
-            ui::run_window()
+            daemon::run_daemon(true)
+        }
+        None if cli.daemon => daemon::run_daemon(false),
+        None if cli.window => {
+            #[cfg(feature = "gui")]
+            {
+                ui::run_window()
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                Err(anyhow!("Dayscape was built without the 'gui' feature"))
+            }
+        }
+        None => {
+            #[cfg(feature = "gui")]
+            {
+                if !daemon::is_daemon_running() {
+                    if let Some(tray_exe) = resolve_trusted_sibling_exe("dayscape-tray") {
+                        let _ = Command::new(tray_exe)
+                            .arg("--opportunistic")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    } else if let Ok(exe) = env::current_exe() {
+                        let _ = Command::new(exe)
+                            .arg("--daemon")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    }
+                }
+                ui::run_window()
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                daemon::run_daemon(true)
+            }
         }
         Some(Commands::Apply(args)) => cmd_apply(args),
         Some(Commands::Next(args)) => cmd_step(args, 1),
         Some(Commands::Prev(args)) => cmd_step(args, -1),
         Some(Commands::Status) => cmd_status(),
         Some(Commands::InstallDesktop) => cmd_install_desktop(),
+        Some(Commands::Quit) => cmd_quit(),
     }
 }
 
@@ -103,7 +144,11 @@ fn cmd_apply(args: ApplyArgs) -> Result<()> {
     let mut library = LibraryStore::load()?;
     let client = BingClient::new();
 
-    let market = args.market.unwrap_or_else(|| cfg.market.clone());
+    let market = match args.market {
+        Some(m) if is_valid_market_code(&m) => m,
+        Some(m) => return Err(anyhow!("invalid market code: {m:?}")),
+        None => cfg.market.clone(),
+    };
 
     let items = client.fetch_wallpapers(&market)?;
     let mut item = items.get(args.index).cloned().ok_or_else(|| {
@@ -140,7 +185,11 @@ fn cmd_step(args: StepArgs, delta: isize) -> Result<()> {
     let mut library = LibraryStore::load()?;
     let client = BingClient::new();
 
-    let market = args.market.unwrap_or_else(|| cfg.market.clone());
+    let market = match args.market {
+        Some(m) if is_valid_market_code(&m) => m,
+        Some(m) => return Err(anyhow!("invalid market code: {m:?}")),
+        None => cfg.market.clone(),
+    };
     let items = client.fetch_wallpapers(&market)?;
     if items.is_empty() {
         return Err(anyhow!("no wallpapers returned"));
@@ -210,6 +259,15 @@ fn cmd_install_desktop() -> Result<()> {
         install_desktop_integration().context("install desktop launcher and icon")?;
     println!("Installed desktop entry: {}", desktop_path.display());
     println!("Installed icon:          {}", icon_path.display());
+    Ok(())
+}
+
+fn cmd_quit() -> Result<()> {
+    if daemon::send_daemon_command("QUIT") {
+        println!("Stopped Dayscape tray daemon.");
+    } else {
+        println!("Dayscape tray daemon is not running.");
+    }
     Ok(())
 }
 

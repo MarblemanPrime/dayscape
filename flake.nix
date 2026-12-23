@@ -32,7 +32,7 @@
 
           meta = with pkgs.lib; {
             description = "Daily desktop wallpapers for Linux in Rust";
-            license = licenses.mit;
+            license = with licenses; [ mit asl20 ];
             platforms = platforms.linux;
             mainProgram = "dayscape";
           };

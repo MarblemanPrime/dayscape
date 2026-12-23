@@ -1,7 +1,7 @@
 # Dayscape
 
 [![CI](https://github.com/MarblemanPrime/dayscape/actions/workflows/ci.yml/badge.svg)](https://github.com/MarblemanPrime/dayscape/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 A fast, lightweight daily desktop wallpaper app for Linux built in **Rust** with **GTK4**, **libadwaita**, and a responsive **StatusNotifierItem** system tray icon.
 
@@ -137,4 +137,11 @@ All wallpaper images remain the copyright of their respective photographers, age
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+Licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

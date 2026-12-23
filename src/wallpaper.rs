@@ -1,4 +1,4 @@
-use crate::config::{APP_NAME, FitMode};
+use crate::config::{APP_ID, APP_NAME, FitMode};
 use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "gui")]
 use gtk4::gio;
@@ -788,15 +788,18 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn format_desktop_entry(exec_cmd: &str, autostart: bool) -> String {
+    let startup_notify = if autostart { "false" } else { "true" };
     let mut entry = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Dayscape\n\
          Comment=Daily desktop wallpapers for Linux\n\
          Exec={exec_cmd}\n\
-         Icon={APP_NAME}\n\
+         Icon={APP_ID}\n\
          Terminal=false\n\
-         Categories=Utility;DesktopSettings;GTK;\n"
+         Categories=Utility;DesktopSettings;GTK;\n\
+         StartupNotify={startup_notify}\n\
+         StartupWMClass={APP_ID}\n"
     );
     if autostart {
         entry.push_str("X-GNOME-Autostart-enabled=true\n");
@@ -828,23 +831,39 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 pub fn install_desktop_integration() -> Result<(PathBuf, PathBuf)> {
     let data = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".local/share"));
     let apps_dir = data.join("applications");
-    let icons_dir = data.join("icons/hicolor/scalable/apps");
+    let hicolor_dir = data.join("icons/hicolor");
+    let icons_dir = hicolor_dir.join("scalable/apps");
     fs::create_dir_all(&apps_dir).context("create applications dir")?;
     fs::create_dir_all(&icons_dir).context("create icons dir")?;
 
-    let icon_path = icons_dir.join(format!("{APP_NAME}.svg"));
+    let icon_path = icons_dir.join(format!("{APP_ID}.svg"));
     write_atomic_file_with_mode(&icon_path, DAYSCAPE_SVG, 0o644)
         .with_context(|| format!("write icon {}", icon_path.display()))?;
+    let legacy_icon_path = icons_dir.join(format!("{APP_NAME}.svg"));
+    write_atomic_file_with_mode(&legacy_icon_path, DAYSCAPE_SVG, 0o644)
+        .with_context(|| format!("write legacy icon {}", legacy_icon_path.display()))?;
 
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from(APP_NAME));
     let exec_cmd = shell_quote_exec(&exe);
-    let desktop_path = apps_dir.join(format!("{APP_NAME}.desktop"));
+    let desktop_path = apps_dir.join(format!("{APP_ID}.desktop"));
     write_atomic_file_with_mode(
         &desktop_path,
         &format_desktop_entry(&exec_cmd, false),
         0o644,
     )
     .with_context(|| format!("write desktop file {}", desktop_path.display()))?;
+
+    let legacy_desktop_path = apps_dir.join(format!("{APP_NAME}.desktop"));
+    if legacy_desktop_path.exists() {
+        let _ = fs::remove_file(&legacy_desktop_path);
+    }
+
+    if hicolor_dir.join("icon-theme.cache").exists() {
+        let hicolor_str = hicolor_dir.to_string_lossy();
+        let _ = run_cmd("gtk-update-icon-cache", &["-f", "-q", "-t", &hicolor_str]);
+    }
+    let apps_str = apps_dir.to_string_lossy();
+    let _ = run_cmd("update-desktop-database", &[&apps_str]);
 
     Ok((desktop_path, icon_path))
 }
@@ -893,7 +912,7 @@ pub fn shell_quote_exec(path: &Path) -> String {
     out
 }
 
-const DAYSCAPE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+const DAYSCAPE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <defs>
     <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0284c7"/>
@@ -933,11 +952,18 @@ mod tests {
 
     #[test]
     fn desktop_entry_contains_expected_fields() {
-        let entry = format_desktop_entry("/usr/local/bin/dayscape --minimized", true);
-        assert!(entry.contains("Name=Dayscape"));
-        assert!(entry.contains("Exec=/usr/local/bin/dayscape --minimized"));
-        assert!(entry.contains("Icon=dayscape"));
-        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+        let autostart_entry = format_desktop_entry("/usr/local/bin/dayscape --minimized", true);
+        assert!(autostart_entry.contains("Name=Dayscape"));
+        assert!(autostart_entry.contains("Exec=/usr/local/bin/dayscape --minimized"));
+        assert!(autostart_entry.contains(&format!("Icon={APP_ID}")));
+        assert!(autostart_entry.contains(&format!("StartupWMClass={APP_ID}")));
+        assert!(autostart_entry.contains("StartupNotify=false"));
+        assert!(autostart_entry.contains("X-GNOME-Autostart-enabled=true"));
+
+        let launcher_entry = format_desktop_entry("/usr/local/bin/dayscape", false);
+        assert!(launcher_entry.contains("StartupNotify=true"));
+        assert!(launcher_entry.contains(&format!("StartupWMClass={APP_ID}")));
+        assert!(!launcher_entry.contains("X-GNOME-Autostart-enabled=true"));
     }
 
     #[test]

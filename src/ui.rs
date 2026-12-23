@@ -389,6 +389,8 @@ pub fn run_window() -> Result<()> {
     };
     let client = BingClient::new();
 
+    glib::set_prgname(Some(APP_ID));
+    glib::set_application_name("Dayscape");
     let app = adw::Application::builder().application_id(APP_ID).build();
 
     let session_slot: Rc<RefCell<Option<GuiSession>>> = Rc::new(RefCell::new(None));
@@ -413,6 +415,15 @@ fn build_and_start(
     client: BingClient,
 ) -> GuiSession {
     install_css();
+    if let Some(display) = gdk::Display::default() {
+        let user_icons_dir = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from(".local/share"))
+            .join("icons");
+        if user_icons_dir.is_dir() {
+            gtk4::IconTheme::for_display(&display).add_search_path(&user_icons_dir);
+        }
+    }
+    gtk4::Window::set_default_icon_name(APP_ID);
 
     let (ui_tx, ui_rx) = async_channel::bounded::<UiEvent>(128);
     let gallery_seq = Arc::new(AtomicU64::new(0));
@@ -614,6 +625,7 @@ fn build_ui_window(
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Dayscape")
+        .icon_name(APP_ID)
         .default_width(980)
         .default_height(700)
         .build();

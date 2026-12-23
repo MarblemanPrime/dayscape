@@ -97,7 +97,9 @@ fn cli_install_desktop_writes_files_to_isolated_xdg_data_home() {
     let cfg_home = root.join("config");
     let data_home = root.join("data");
     fs::create_dir_all(&cfg_home).unwrap();
-    fs::create_dir_all(&data_home).unwrap();
+    fs::create_dir_all(data_home.join("applications")).unwrap();
+    let legacy_desktop = data_home.join("applications/dayscape.desktop");
+    fs::write(&legacy_desktop, "[Desktop Entry]\nName=Old\n").unwrap();
 
     let out = Command::new(bin_path())
         .arg("install-desktop")
@@ -107,16 +109,25 @@ fn cli_install_desktop_writes_files_to_isolated_xdg_data_home() {
         .unwrap();
     assert!(out.status.success());
 
-    let desktop_file = data_home.join("applications/dayscape.desktop");
-    let icon_file = data_home.join("icons/hicolor/scalable/apps/dayscape.svg");
+    let desktop_file = data_home.join("applications/io.github.marblemanprime.Dayscape.desktop");
+    let icon_file =
+        data_home.join("icons/hicolor/scalable/apps/io.github.marblemanprime.Dayscape.svg");
+    let legacy_icon_file = data_home.join("icons/hicolor/scalable/apps/dayscape.svg");
+    assert!(!legacy_desktop.exists());
     assert!(desktop_file.is_file());
     assert!(icon_file.is_file());
+    assert!(legacy_icon_file.is_file());
 
     let desktop_content = fs::read_to_string(&desktop_file).unwrap();
     assert!(desktop_content.contains("Name=Dayscape"));
-    assert!(desktop_content.contains("Icon=dayscape"));
-    let icon_content = fs::read_to_string(&icon_file).unwrap();
-    assert!(icon_content.contains("<svg"));
+    assert!(desktop_content.contains("Icon=io.github.marblemanprime.Dayscape"));
+    assert!(desktop_content.contains("StartupWMClass=io.github.marblemanprime.Dayscape"));
+    assert!(fs::read_to_string(&icon_file).unwrap().contains("<svg"));
+    assert!(
+        fs::read_to_string(&legacy_icon_file)
+            .unwrap()
+            .contains("<svg")
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

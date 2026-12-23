@@ -6,11 +6,14 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::Duration;
 
 static WP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static WAYLAND_BG_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopEnv {
@@ -397,7 +400,7 @@ pub fn format_cosmic_bg_config(path: &Path, fit: FitMode) -> String {
     )
 }
 
-fn write_atomic_file(path: &Path, contents: &str) -> Result<()> {
+fn write_atomic_file_with_mode(path: &Path, contents: &str, mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create parent dir {}", parent.display()))?;
@@ -406,9 +409,16 @@ fn write_atomic_file(path: &Path, contents: &str) -> Result<()> {
     let seq = WP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = opts
             .open(&tmp)
             .with_context(|| format!("create temp file {}", tmp.display()))?;
         file.write_all(contents.as_bytes())
@@ -429,7 +439,7 @@ fn apply_cosmic(path: &Path, fit: FitMode) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from(".config"))
         .join("cosmic/com.system76.CosmicBackground/v1/all");
     let ron = format_cosmic_bg_config(path, fit);
-    if write_atomic_file(&cfg_path, &ron).is_ok() {
+    if write_atomic_file_with_mode(&cfg_path, &ron, 0o600).is_ok() {
         return Ok(());
     }
     apply_wayland_compositor(path, fit, DesktopEnv::Cosmic)
@@ -520,11 +530,12 @@ fn apply_wayland_compositor(path: &Path, fit: FitMode, de: DesktopEnv) -> Result
             return Ok(());
         }
     }
-    if de == DesktopEnv::Hyprland {
-        let preload = format!(",{}", p);
+    if de == DesktopEnv::Hyprland && !p.contains(',') {
+        let preload = format!(",{p}");
         if run_cmd("hyprctl", &["hyprpaper", "preload", p.as_ref()]).is_ok()
             && run_cmd("hyprctl", &["hyprpaper", "wallpaper", &preload]).is_ok()
         {
+            let _ = run_cmd("hyprctl", &["hyprpaper", "unload", "unused"]);
             return Ok(());
         }
     } else if de == DesktopEnv::Sway {
@@ -538,14 +549,9 @@ fn apply_wayland_compositor(path: &Path, fit: FitMode, de: DesktopEnv) -> Result
             return Ok(());
         }
     }
-    if Command::new("wbg")
-        .arg(p.as_ref())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-    {
+    let mut wbg_cmd = Command::new("wbg");
+    wbg_cmd.arg(p.as_ref());
+    if spawn_wayland_bg_daemon(wbg_cmd) {
         return Ok(());
     }
     let swaybg_mode = match fit {
@@ -554,19 +560,38 @@ fn apply_wayland_compositor(path: &Path, fit: FitMode, de: DesktopEnv) -> Result
         FitMode::Stretched => "stretch",
         FitMode::Centered => "center",
     };
-    if Command::new("swaybg")
-        .args(["-i", p.as_ref(), "-m", swaybg_mode])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-    {
+    let mut swaybg_cmd = Command::new("swaybg");
+    swaybg_cmd.args(["-i", p.as_ref(), "-m", swaybg_mode]);
+    if spawn_wayland_bg_daemon(swaybg_cmd) {
         return Ok(());
     }
     Err(anyhow!(
         "no Wayland wallpaper backend succeeded; install one of: swww, awww, swaybg, hyprpaper, or wbg"
     ))
+}
+
+fn spawn_wayland_bg_daemon(mut cmd: Command) -> bool {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    thread::sleep(Duration::from_millis(80));
+    match child.try_wait() {
+        Ok(None) => {
+            let mut slot = match WAYLAND_BG_CHILD.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(mut prev) = slot.replace(child) {
+                let _ = prev.kill();
+                let _ = prev.wait();
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn apply_generic_x11(path: &Path, fit: FitMode) -> Result<()> {
@@ -632,15 +657,19 @@ pub fn is_safe_http_url(url: &str) -> bool {
     {
         return false;
     }
-    let rest = if let Some(r) = url.strip_prefix("https://") {
-        r
-    } else if let Some(r) = url.strip_prefix("http://") {
-        r
-    } else {
+    let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.is_empty() && !authority.contains('@')
+    let Ok((host, port)) = crate::api::parse_authority_host_port(authority) else {
+        return false;
+    };
+    if let Some(p) = port
+        && p != 443
+    {
+        return false;
+    }
+    host == "bing.com" || host.ends_with(".bing.com")
 }
 
 pub fn open_url(url: &str) {
@@ -705,7 +734,7 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from(APP_NAME));
     let exec_cmd = format!("{} --minimized", shell_quote_exec(&exe));
     let content = format_desktop_entry(&exec_cmd, true);
-    fs::write(&path, content)
+    write_atomic_file_with_mode(&path, &content, 0o644)
         .with_context(|| format!("write autostart file {}", path.display()))?;
     Ok(())
 }
@@ -718,14 +747,18 @@ pub fn install_desktop_integration() -> Result<(PathBuf, PathBuf)> {
     fs::create_dir_all(&icons_dir).context("create icons dir")?;
 
     let icon_path = icons_dir.join(format!("{APP_NAME}.svg"));
-    fs::write(&icon_path, DAYSCAPE_SVG)
+    write_atomic_file_with_mode(&icon_path, DAYSCAPE_SVG, 0o644)
         .with_context(|| format!("write icon {}", icon_path.display()))?;
 
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from(APP_NAME));
     let exec_cmd = shell_quote_exec(&exe);
     let desktop_path = apps_dir.join(format!("{APP_NAME}.desktop"));
-    fs::write(&desktop_path, format_desktop_entry(&exec_cmd, false))
-        .with_context(|| format!("write desktop file {}", desktop_path.display()))?;
+    write_atomic_file_with_mode(
+        &desktop_path,
+        &format_desktop_entry(&exec_cmd, false),
+        0o644,
+    )
+    .with_context(|| format!("write desktop file {}", desktop_path.display()))?;
 
     Ok((desktop_path, icon_path))
 }
@@ -922,7 +955,11 @@ mod tests {
     #[test]
     fn url_allowlist_blocks_non_http_and_control_chars() {
         assert!(is_safe_http_url("https://www.bing.com/search?q=test"));
-        assert!(is_safe_http_url("http://www.bing.com/"));
+        assert!(is_safe_http_url("https://bing.com/quiz"));
+        assert!(is_safe_http_url("https://www.bing.com:443/search?q=test"));
+        assert!(!is_safe_http_url("http://www.bing.com/"));
+        assert!(!is_safe_http_url("https://evil.example.com/"));
+        assert!(!is_safe_http_url("https://www.bing.com:8443/"));
         assert!(!is_safe_http_url(""));
         assert!(!is_safe_http_url("file:///etc/passwd"));
         assert!(!is_safe_http_url("javascript:alert(1)"));

@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/MarblemanPrime/dayscape/actions/workflows/ci.yml/badge.svg)](https://github.com/MarblemanPrime/dayscape/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](src/lib.rs)
 
 A fast, lightweight daily desktop wallpaper app for Linux built in **Rust** with **GTK4**, **libadwaita**, and a responsive **StatusNotifierItem** system tray icon.
 
@@ -13,9 +14,10 @@ Dayscape automatically fetches the daily Bing Image of the Day in UHD directly o
 ## Features
 
 - **Daily UHD Wallpapers**: Fetches Bing Image of the Day in UHD (with automatic fallback to `HPImageArchive.aspx`), respects Bing's downloadable wallpaper (`wp`) flag, validates HTTPS/CDN allowlists on every redirect, and checks image magic bytes.
-- **Fast System Tray (`ksni`)**:
+- **Headless System Tray Daemon (`ksni`) + On-Demand GUI**:
+  - `dayscape --minimized` runs as a lightweight pure-Rust tray daemon with **zero GTK4/libadwaita/Vulkan initialization** and spawns the GUI window only when opened; closing the window reclaims 100% of GUI memory immediately.
   - Instant menu opening on left-click (`ItemIsMenu = true`, no double-click delay on GNOME/Ubuntu AppIndicator).
-  - Middle-click opens the main window; non-blocking coalesced D-Bus updates keep the UI responsive.
+  - Middle-click opens the main window; non-blocking coalesced D-Bus updates keep interactions snappy.
   - Quick actions for **Next Wallpaper**, **Previous Wallpaper**, **Refresh Now**, **Learn More About This Photo**, **Daily Auto-Refresh**, and **Quit**.
 - **GTK4 + libadwaita UI**:
   - **Home**: High-resolution wallpaper preview (decoded asynchronously off the main thread), Previous/Next stepping, pip indicators, `Set as Wallpaper`, `Save Copy…`, photo description, photographer copyright, `Learn More on Bing`, and `Bing Homepage Quiz` links.

@@ -1,13 +1,15 @@
 use crate::api::WallpaperItem;
-use crate::config::library_index_path;
+use crate::config::{Config, library_index_path};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static STORE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -111,6 +113,9 @@ impl LibraryStore {
 
     pub fn list_downloaded(&self) -> Vec<WallpaperItem> {
         let allowed_dir = self.allowed_wallpapers_dir();
+        let Ok(canon_dir) = fs::canonicalize(&allowed_dir) else {
+            return Vec::new();
+        };
         let mut items: Vec<&StoredEntry> = self
             .entries
             .iter()
@@ -118,7 +123,7 @@ impl LibraryStore {
                 e.item
                     .local_path
                     .as_ref()
-                    .map(|p| is_confined_regular_file(p, &allowed_dir))
+                    .map(|p| is_confined_with_canon_dir(p, &allowed_dir, &canon_dir))
                     .unwrap_or(false)
             })
             .collect();
@@ -127,12 +132,13 @@ impl LibraryStore {
     }
 
     pub fn get_local_path(&self, id: &str) -> Option<PathBuf> {
-        let allowed_dir = self.allowed_wallpapers_dir();
-        self.entries
+        let path = self
+            .entries
             .iter()
             .find(|e| e.item.id == id)
-            .and_then(|e| e.item.local_path.clone())
-            .filter(|p| is_confined_regular_file(p, &allowed_dir))
+            .and_then(|e| e.item.local_path.as_ref())?;
+        let allowed_dir = self.allowed_wallpapers_dir();
+        is_confined_regular_file(path, &allowed_dir).then(|| path.clone())
     }
 
     pub fn prune_cache(
@@ -157,13 +163,18 @@ impl LibraryStore {
             return;
         }
         let allowed_dir = self.allowed_wallpapers_dir();
+        let Ok(canon_dir) = fs::canonicalize(&allowed_dir) else {
+            self.entries.clear();
+            return;
+        };
         let removed_set: HashSet<&Path> = removed_paths.iter().map(PathBuf::as_path).collect();
         self.entries.retain(|e| {
             e.item
                 .local_path
                 .as_ref()
                 .map(|p| {
-                    !removed_set.contains(p.as_path()) && is_confined_regular_file(p, &allowed_dir)
+                    !removed_set.contains(p.as_path())
+                        && is_confined_with_canon_dir(p, &allowed_dir, &canon_dir)
                 })
                 .unwrap_or(false)
         });
@@ -220,11 +231,15 @@ impl LibraryStore {
 
     fn sync_existing_entries(&mut self) {
         let allowed_dir = self.allowed_wallpapers_dir();
+        let Ok(canon_dir) = fs::canonicalize(&allowed_dir) else {
+            self.entries.clear();
+            return;
+        };
         self.entries.retain(|e| {
             e.item
                 .local_path
                 .as_ref()
-                .map(|p| is_confined_regular_file(p, &allowed_dir))
+                .map(|p| is_confined_with_canon_dir(p, &allowed_dir, &canon_dir))
                 .unwrap_or(false)
         });
     }
@@ -236,6 +251,28 @@ fn is_regular_non_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_confined_with_canon_dir(path: &Path, raw_allowed_dir: &Path, canon_dir: &Path) -> bool {
+    // Fast path for direct children: avoids repeated full `realpath()` walks.
+    let parent = path.parent();
+    if parent == Some(raw_allowed_dir) || parent == Some(canon_dir) {
+        if let Some(name) = path.file_name()
+            && !name.is_empty()
+            && name != "."
+            && name != ".."
+        {
+            return is_regular_non_symlink(&canon_dir.join(name));
+        }
+        return false;
+    }
+    if !is_regular_non_symlink(path) {
+        return false;
+    }
+    let Ok(canon_file) = fs::canonicalize(path) else {
+        return false;
+    };
+    canon_file.starts_with(canon_dir)
+}
+
 pub fn is_confined_regular_file(path: &Path, allowed_dir: &Path) -> bool {
     if !is_regular_non_symlink(path) {
         return false;
@@ -243,10 +280,7 @@ pub fn is_confined_regular_file(path: &Path, allowed_dir: &Path) -> bool {
     let Ok(canon_dir) = fs::canonicalize(allowed_dir) else {
         return false;
     };
-    let Ok(canon_file) = fs::canonicalize(path) else {
-        return false;
-    };
-    canon_file.starts_with(&canon_dir)
+    is_confined_with_canon_dir(path, allowed_dir, &canon_dir)
 }
 
 fn paths_match(a: &Path, b: &Path) -> bool {
@@ -337,6 +371,349 @@ pub fn prune_orphaned_thumbnails(thumbs_dir: &Path, keep_ids: &HashSet<String>) 
         }
     }
     Ok(removed)
+}
+
+struct PersistSlot {
+    pending_config: Option<(Config, Option<PathBuf>)>,
+    pending_library: Option<LibraryStore>,
+    worker_active: bool,
+    saving: bool,
+}
+
+type PersistHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Coalescing, scale-to-zero background persister for `Config` and `LibraryStore`.
+/// Collapses rapid bursts (e.g. spin-button ticks) into one atomic write and exits its
+/// worker thread when idle.
+#[derive(Clone)]
+pub struct StatePersister {
+    shared: Arc<(Mutex<PersistSlot>, Condvar)>,
+    on_saved: Option<PersistHook>,
+}
+
+impl Default for StatePersister {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StatePersister {
+    pub fn new() -> Self {
+        Self::with_hook(None)
+    }
+
+    pub fn with_hook(on_saved: Option<PersistHook>) -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(PersistSlot {
+                    pending_config: None,
+                    pending_library: None,
+                    worker_active: false,
+                    saving: false,
+                }),
+                Condvar::new(),
+            )),
+            on_saved,
+        }
+    }
+
+    pub fn save_config(&self, cfg: Config) {
+        self.enqueue_config(cfg, None);
+    }
+
+    pub fn save_config_to(&self, cfg: Config, path: PathBuf) {
+        self.enqueue_config(cfg, Some(path));
+    }
+
+    fn enqueue_config(&self, cfg: Config, path: Option<PathBuf>) {
+        let should_spawn = {
+            let (lock, cvar) = &*self.shared;
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            slot.pending_config = Some((cfg, path));
+            let spawn = !slot.worker_active;
+            if spawn {
+                slot.worker_active = true;
+            }
+            cvar.notify_all();
+            spawn
+        };
+        if should_spawn {
+            self.spawn_worker();
+        }
+    }
+
+    pub fn save_library(&self, lib: LibraryStore) {
+        let should_spawn = {
+            let (lock, cvar) = &*self.shared;
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            slot.pending_library = Some(lib);
+            let spawn = !slot.worker_active;
+            if spawn {
+                slot.worker_active = true;
+            }
+            cvar.notify_all();
+            spawn
+        };
+        if should_spawn {
+            self.spawn_worker();
+        }
+    }
+
+    pub fn flush(&self) {
+        let (lock, cvar) = &*self.shared;
+        let (cfg_opt, lib_opt) = {
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            while slot.saving {
+                slot = match cvar.wait(slot) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+            }
+            let c = slot.pending_config.take();
+            let l = slot.pending_library.take();
+            if c.is_some() || l.is_some() {
+                slot.saving = true;
+            }
+            (c, l)
+        };
+        let wrote = write_persist_batch(cfg_opt, lib_opt);
+        if wrote {
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            slot.saving = false;
+            cvar.notify_all();
+            drop(slot);
+            if let Some(hook) = &self.on_saved {
+                hook();
+            }
+        }
+    }
+
+    fn spawn_worker(&self) {
+        let shared = Arc::clone(&self.shared);
+        let on_saved = self.on_saved.clone();
+        let spawned = thread::Builder::new()
+            .name("state-persist".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                loop {
+                    // Brief debounce to coalesce rapid bursts into one atomic write.
+                    thread::sleep(Duration::from_millis(40));
+                    let (cfg_opt, lib_opt) = {
+                        let mut slot = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        while slot.saving {
+                            slot = match cvar.wait(slot) {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                        }
+                        let c = slot.pending_config.take();
+                        let l = slot.pending_library.take();
+                        if c.is_none() && l.is_none() {
+                            slot.worker_active = false;
+                            cvar.notify_all();
+                            break;
+                        }
+                        slot.saving = true;
+                        (c, l)
+                    };
+                    let wrote = write_persist_batch(cfg_opt, lib_opt);
+                    {
+                        let mut slot = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        slot.saving = false;
+                        cvar.notify_all();
+                    }
+                    if wrote && let Some(hook) = &on_saved {
+                        hook();
+                    }
+                }
+            });
+        if spawned.is_err() {
+            // Fall back to synchronous flush if thread creation fails.
+            let (lock, cvar) = &*self.shared;
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            slot.worker_active = false;
+            cvar.notify_all();
+            drop(slot);
+            self.flush();
+        }
+    }
+}
+
+fn write_persist_batch(
+    cfg_opt: Option<(Config, Option<PathBuf>)>,
+    lib_opt: Option<LibraryStore>,
+) -> bool {
+    let mut wrote = false;
+    if let Some((cfg, path_opt)) = cfg_opt {
+        let res = match path_opt {
+            Some(p) => cfg.save_to(&p),
+            None => cfg.save(),
+        };
+        if res.is_ok() {
+            wrote = true;
+        }
+    }
+    if let Some(lib) = lib_opt
+        && lib.save().is_ok()
+    {
+        wrote = true;
+    }
+    wrote
+}
+
+struct PoolInner<J> {
+    queue: VecDeque<J>,
+    active_workers: usize,
+    max_workers: usize,
+    max_queue: usize,
+}
+
+type PoolHandler<J> = Arc<dyn Fn(J) + Send + Sync>;
+
+/// Bounded, scale-to-zero background worker pool.
+/// Threads are spawned on demand up to `max_workers` and exit automatically after `idle_timeout`.
+pub struct BoundedWorkerPool<J: Send + 'static> {
+    shared: Arc<(Mutex<PoolInner<J>>, Condvar)>,
+    idle_timeout: Duration,
+    handler: PoolHandler<J>,
+    name: &'static str,
+}
+
+impl<J: Send + 'static> Clone for BoundedWorkerPool<J> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            idle_timeout: self.idle_timeout,
+            handler: Arc::clone(&self.handler),
+            name: self.name,
+        }
+    }
+}
+
+impl<J: Send + 'static> BoundedWorkerPool<J> {
+    pub fn new<F>(
+        name: &'static str,
+        max_workers: usize,
+        max_queue: usize,
+        idle_timeout: Duration,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(J) + Send + Sync + 'static,
+    {
+        Self {
+            shared: Arc::new((
+                Mutex::new(PoolInner {
+                    queue: VecDeque::new(),
+                    active_workers: 0,
+                    max_workers: max_workers.max(1),
+                    max_queue: max_queue.max(1),
+                }),
+                Condvar::new(),
+            )),
+            idle_timeout,
+            handler: Arc::new(handler),
+            name,
+        }
+    }
+
+    pub fn submit(&self, job: J) {
+        let should_spawn = {
+            let (lock, cvar) = &*self.shared;
+            let mut inner = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            while inner.queue.len() >= inner.max_queue {
+                inner.queue.pop_front();
+            }
+            inner.queue.push_back(job);
+            let spawn = inner.active_workers < inner.max_workers
+                && inner.queue.len() > inner.active_workers;
+            let spawn_first = inner.active_workers == 0;
+            if spawn || spawn_first {
+                inner.active_workers += 1;
+                true
+            } else {
+                cvar.notify_one();
+                false
+            }
+        };
+
+        if should_spawn {
+            let shared = Arc::clone(&self.shared);
+            let handler = Arc::clone(&self.handler);
+            let idle_timeout = self.idle_timeout;
+            let spawned = thread::Builder::new()
+                .name(self.name.to_string())
+                .spawn(move || {
+                    let (lock, cvar) = &*shared;
+                    loop {
+                        let job_opt = {
+                            let mut inner = match lock.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            if let Some(j) = inner.queue.pop_front() {
+                                Some(j)
+                            } else {
+                                let (mut inner, _) = match cvar.wait_timeout(inner, idle_timeout) {
+                                    Ok(pair) => pair,
+                                    Err(p) => p.into_inner(),
+                                };
+                                if let Some(j) = inner.queue.pop_front() {
+                                    Some(j)
+                                } else {
+                                    inner.active_workers = inner.active_workers.saturating_sub(1);
+                                    None
+                                }
+                            }
+                        };
+                        match job_opt {
+                            Some(job) => handler(job),
+                            None => break,
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                let (lock, _) = &*self.shared;
+                let mut inner = match lock.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                inner.active_workers = inner.active_workers.saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn active_workers(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        match lock.lock() {
+            Ok(g) => g.active_workers,
+            Err(p) => p.into_inner().active_workers,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -480,5 +857,45 @@ mod tests {
         assert!(!orphan_thumb.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_persister_coalesces_and_flushes() {
+        let dir = temp_dir("persister");
+        let cfg_path = dir.join("config.toml");
+        let persister = StatePersister::new();
+
+        for i in [10usize, 20, 30, 42] {
+            let cfg = Config {
+                max_cached_wallpapers: i,
+                ..Default::default()
+            };
+            persister.save_config_to(cfg, cfg_path.clone());
+        }
+        persister.flush();
+
+        let loaded = Config::load_from(&cfg_path).expect("load persisted config");
+        assert_eq!(loaded.max_cached_wallpapers, 42);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_worker_pool_executes_and_scales_to_zero() {
+        use std::sync::atomic::AtomicUsize;
+
+        let done = Arc::new(AtomicUsize::new(0));
+        let done_c = Arc::clone(&done);
+        let pool = BoundedWorkerPool::new("test-pool", 2, 4, Duration::from_millis(60), move |n| {
+            done_c.fetch_add(n, Ordering::SeqCst);
+        });
+
+        pool.submit(1);
+        pool.submit(2);
+        pool.submit(3);
+
+        thread::sleep(Duration::from_millis(160));
+        assert_eq!(done.load(Ordering::SeqCst), 6);
+        assert_eq!(pool.active_workers(), 0);
     }
 }

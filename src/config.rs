@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -131,10 +131,39 @@ pub fn library_index_path() -> PathBuf {
     data_dir().join("library.json")
 }
 
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!("refusing symlinked directory {}", path.display()));
+            }
+            if !meta.is_dir() {
+                return Err(anyhow!("expected directory at {}", path.display()));
+            }
+        } else {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .with_context(|| format!("create private dir {}", path.display()))?;
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path).with_context(|| format!("create dir {}", path.display()))
+    }
+}
+
 pub fn ensure_app_dirs() -> Result<()> {
-    fs::create_dir_all(config_dir()).context("create config directory")?;
-    fs::create_dir_all(wallpapers_dir()).context("create wallpapers directory")?;
-    fs::create_dir_all(thumbs_dir()).context("create thumbnails directory")?;
+    ensure_private_dir(&config_dir()).context("create config directory")?;
+    ensure_private_dir(&data_dir()).context("create data directory")?;
+    ensure_private_dir(&wallpapers_dir()).context("create wallpapers directory")?;
+    ensure_private_dir(&thumbs_dir()).context("create thumbnails directory")?;
     Ok(())
 }
 
@@ -300,5 +329,23 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_sets_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_test_path("priv");
+        let target = base.join("secure");
+        ensure_private_dir(&target).expect("create private dir");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

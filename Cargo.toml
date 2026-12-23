@@ -22,6 +22,7 @@ toml = "1"
 ureq = { version = "3", features = ["json"] }
 
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
 strip = "symbols"
+panic = "abort"

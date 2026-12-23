@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -36,8 +39,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Check shell scripts
+        run: bash -n install.sh uninstall.sh
+
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
 
   security-audit:
     runs-on: ubuntu-latest

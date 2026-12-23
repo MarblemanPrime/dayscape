@@ -185,7 +185,8 @@ if [[ "$ENABLE_SYSTEMD_TIMER" == true ]]; then
             SYS_BIN="${SYS_BIN//\"/\\\"}"
             SYS_BIN="\"${SYS_BIN}\""
         fi
-        sed "s|@BIN_PATH@|${SYS_BIN}|g" packaging/systemd/dayscape.service > "${UNIT_DIR}/dayscape.service"
+        SERVICE_TPL="$(<packaging/systemd/dayscape.service)"
+        printf '%s\n' "${SERVICE_TPL//@BIN_PATH@/${SYS_BIN}}" > "${UNIT_DIR}/dayscape.service"
         cp packaging/systemd/dayscape.timer "${UNIT_DIR}/dayscape.timer"
         systemctl --user daemon-reload
         systemctl --user enable --now dayscape.timer

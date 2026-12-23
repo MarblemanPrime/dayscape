@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -16,14 +17,7 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const ALLOWED_IMAGE_DOMAINS: &[&str] = &[
-    "bing.com",
-    "bing.net",
-    "bingapis.com",
-    "microsoft.com",
-    "msecnd.net",
-    "akamaized.net",
-];
+const ALLOWED_IMAGE_DOMAINS: &[&str] = &["bing.com", "bing.net", "bingapis.com"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WallpaperItem {
@@ -103,6 +97,7 @@ struct RawClassicImage {
 pub struct BingClient {
     agent: ureq::Agent,
     allow_loopback: bool,
+    inflight: Arc<(Mutex<HashSet<PathBuf>>, Condvar)>,
 }
 
 impl Default for BingClient {
@@ -118,6 +113,9 @@ impl BingClient {
 
     pub fn with_allow_loopback(allow_loopback: bool) -> Self {
         let config = ureq::Agent::config_builder()
+            .timeout_resolve(Some(Duration::from_secs(5)))
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_recv_response(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(20)))
             .max_redirects(0)
             .max_redirects_will_error(false)
@@ -125,6 +123,7 @@ impl BingClient {
         Self {
             agent: config.into(),
             allow_loopback,
+            inflight: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
         }
     }
 
@@ -195,10 +194,10 @@ impl BingClient {
 
             let resp = match resp_opt {
                 Some(r) => r,
-                None => {
-                    let err = last_err.expect("request loop failed without error");
-                    return Err(err).with_context(|| format!("GET {current_url}"));
-                }
+                None => match last_err {
+                    Some(err) => return Err(err).with_context(|| format!("GET {current_url}")),
+                    None => return Err(anyhow!("request failed for {current_url}")),
+                },
             };
 
             let status = resp.status().as_u16();
@@ -262,6 +261,30 @@ impl BingClient {
     }
 
     fn download_to_path(&self, url: &str, target: &Path) -> Result<()> {
+        // Deduplicate concurrent downloads targeting the same path across worker threads.
+        let target_key = target.to_path_buf();
+        let _guard = {
+            let (lock, cvar) = &*self.inflight;
+            let mut set = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            while set.contains(&target_key) {
+                set = match cvar.wait(set) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+            }
+            if is_nonempty_file(target) {
+                return Ok(());
+            }
+            set.insert(target_key.clone());
+            InflightGuard {
+                inflight: Arc::clone(&self.inflight),
+                key: target_key,
+            }
+        };
+
         let (final_url, mut resp) = self.get_with_validated_redirects(url)?;
         let mut reader = resp.body_mut().as_reader();
 
@@ -304,9 +327,14 @@ impl BingClient {
         let part_path = parent.join(format!(".{stem}.{}.{seq}.part", std::process::id()));
 
         let write_res = (|| -> Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
                 .open(&part_path)
                 .with_context(|| format!("create temp image {}", part_path.display()))?;
             file.write_all(&first_buf)
@@ -342,6 +370,23 @@ impl BingClient {
             let _ = fs::remove_file(&part_path);
         }
         write_res
+    }
+}
+
+struct InflightGuard {
+    inflight: Arc<(Mutex<HashSet<PathBuf>>, Condvar)>,
+    key: PathBuf,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.inflight;
+        let mut set = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        set.remove(&self.key);
+        cvar.notify_all();
     }
 }
 
@@ -418,24 +463,7 @@ pub fn validate_download_url(url: &str, allow_loopback: bool) -> Result<()> {
         return Err(anyhow!("invalid download URL authority"));
     }
 
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    } else {
-        authority
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-    };
-
-    if host.is_empty() {
-        return Err(anyhow!("missing download URL host"));
-    }
+    let (host, port) = parse_authority_host_port(authority)?;
 
     if allow_loopback && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
         return Ok(());
@@ -443,6 +471,12 @@ pub fn validate_download_url(url: &str, allow_loopback: bool) -> Result<()> {
 
     if !is_https {
         return Err(anyhow!("insecure HTTP download URL rejected: {url}"));
+    }
+
+    if let Some(p) = port
+        && p != 443
+    {
+        return Err(anyhow!("non-standard HTTPS port rejected: {p}"));
     }
 
     let allowed = ALLOWED_IMAGE_DOMAINS
@@ -453,6 +487,55 @@ pub fn validate_download_url(url: &str, allow_loopback: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub(crate) fn parse_authority_host_port(authority: &str) -> Result<(String, Option<u16>)> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err(anyhow!("invalid URL authority"));
+    }
+    let (raw_host, port_str) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed
+            .find(']')
+            .ok_or_else(|| anyhow!("unclosed IPv6 bracket in URL authority"))?;
+        let host = &bracketed[..close];
+        let rest = &bracketed[close + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(p) = rest.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(anyhow!("invalid characters after IPv6 host"));
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if p.contains(':') {
+            return Err(anyhow!("invalid port syntax in URL authority"));
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(anyhow!("missing URL host"));
+    }
+
+    let port = match port_str {
+        None => None,
+        Some("") => return Err(anyhow!("empty port in URL authority")),
+        Some(p) => {
+            if !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(anyhow!("non-numeric port in URL authority"));
+            }
+            let parsed = p
+                .parse::<u16>()
+                .map_err(|_| anyhow!("invalid port number in URL authority"))?;
+            Some(parsed)
+        }
+    };
+
+    Ok((host, port))
 }
 
 pub fn is_supported_image_bytes(bytes: &[u8]) -> bool {
@@ -489,8 +572,8 @@ pub fn safe_file_stem(id: &str) -> Result<String> {
 }
 
 fn is_nonempty_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && m.len() > 0)
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() && m.len() > 0)
         .unwrap_or(false)
 }
 
@@ -606,6 +689,16 @@ pub fn parse_v2_wallpapers_json(raw: &str) -> Result<Vec<WallpaperItem>> {
                 img.full_date_string
             };
             let id = make_wallpaper_id(&img.startdate, &img.urlbase);
+            let copyright_link = if img.copyrightlink.starts_with('/') {
+                format!("https://www.bing.com{}", img.copyrightlink)
+            } else {
+                img.copyrightlink
+            };
+            let quiz_link = if img.quiz.starts_with('/') {
+                format!("https://www.bing.com{}", img.quiz)
+            } else {
+                img.quiz
+            };
             WallpaperItem {
                 id,
                 startdate: img.startdate,
@@ -614,8 +707,8 @@ pub fn parse_v2_wallpapers_json(raw: &str) -> Result<Vec<WallpaperItem>> {
                 headline: img.headline,
                 description: img.description,
                 copyright_text: img.copyrighttext,
-                copyright_link: img.copyrightlink,
-                quiz_link: img.quiz,
+                copyright_link,
+                quiz_link,
                 urlbase: img.urlbase,
                 source_type: img.source_type,
                 local_path: None,

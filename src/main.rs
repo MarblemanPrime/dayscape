@@ -1,13 +1,18 @@
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand};
 use dayscape::api::{BingClient, compute_next_index};
 use dayscape::config::{Config, config_path, ensure_app_dirs, wallpapers_dir};
+use dayscape::daemon;
 use dayscape::storage::LibraryStore;
 use dayscape::ui;
 use dayscape::wallpaper::{
     apply_wallpaper, detect_desktop_env, detect_distro_name, detect_session_type,
     install_desktop_integration, is_autostart_enabled,
 };
+use std::env;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -16,9 +21,17 @@ use dayscape::wallpaper::{
     about = "Dayscape — daily UHD desktop wallpapers for Linux with GTK4/libadwaita UI and system tray"
 )]
 struct Cli {
-    /// Start the GUI hidden in the system tray
+    /// Start the lightweight background system tray daemon (no GUI window)
     #[arg(long)]
     minimized: bool,
+
+    /// Internal: opportunistic background tray daemon (exits if SNI unavailable)
+    #[arg(long, hide = true)]
+    daemon: bool,
+
+    /// Internal: run only the GTK4/libadwaita GUI window process
+    #[arg(long, hide = true)]
+    window: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -60,7 +73,22 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        None => ui::run_gui(cli.minimized),
+        None if cli.minimized => daemon::run_daemon(true),
+        None if cli.daemon => daemon::run_daemon(false),
+        None if cli.window => ui::run_window(),
+        None => {
+            if !daemon::is_daemon_running()
+                && let Ok(exe) = env::current_exe()
+            {
+                let _ = Command::new(exe)
+                    .arg("--daemon")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            ui::run_window()
+        }
         Some(Commands::Apply(args)) => cmd_apply(args),
         Some(Commands::Next(args)) => cmd_step(args, 1),
         Some(Commands::Prev(args)) => cmd_step(args, -1),
@@ -99,6 +127,7 @@ fn cmd_apply(args: ApplyArgs) -> Result<()> {
         cfg.last_applied_date = Some(item.startdate.clone());
         cfg.last_applied_path = Some(path.clone());
         cfg.save()?;
+        daemon::notify_daemon_reload();
         let _ = library.prune_cache(&wallpapers_dir(), cfg.max_cached_wallpapers, Some(&path));
     }
 
@@ -134,6 +163,7 @@ fn cmd_step(args: StepArgs, delta: isize) -> Result<()> {
         cfg.last_applied_date = Some(item.startdate.clone());
         cfg.last_applied_path = Some(path.clone());
         cfg.save()?;
+        daemon::notify_daemon_reload();
         let _ = library.prune_cache(&wallpapers_dir(), cfg.max_cached_wallpapers, Some(&path));
     }
 

@@ -222,6 +222,10 @@ fn download_url_validation_enforces_https_and_bing_allowlist() {
         )
         .is_ok()
     );
+    assert!(validate_download_url("https://www.bing.com:443/th?id=a.jpg", false).is_ok());
+    assert!(validate_download_url("https://www.bing.com:8443/th?id=a.jpg", false).is_err());
+    assert!(validate_download_url("https://evil.akamaized.net/a.jpg", false).is_err());
+    assert!(validate_download_url("https://www.microsoft.com/a.jpg", false).is_err());
     assert!(validate_download_url("http://www.bing.com/th?id=test.jpg", false).is_err());
     assert!(validate_download_url("file:///etc/passwd", false).is_err());
     assert!(validate_download_url("https://evil.example.com/a.jpg", false).is_err());
@@ -229,6 +233,31 @@ fn download_url_validation_enforces_https_and_bing_allowlist() {
     assert!(validate_download_url("https://www.bing.com/\nfoo", false).is_err());
     assert!(validate_download_url("https://user@www.bing.com/a.jpg", false).is_err());
     assert!(validate_download_url("http://127.0.0.1:8080/a.jpg", true).is_ok());
+}
+
+#[test]
+fn concurrent_downloads_are_deduplicated() {
+    let dir = temp_dir("dedup_dl");
+    let wp_dir = dir.join("wallpapers");
+    let payload = b"\xff\xd8\xff\xe0CONCURRENT_JPEG_DATA".to_vec();
+    let server = MockServer::start(200, payload.clone());
+    let client = BingClient::with_allow_loopback(true);
+    let item = sample_item("shared_item", &server.url("/th?id=OHR.Shared_UHD.jpg"));
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let c = client.clone();
+        let it = item.clone();
+        let d = wp_dir.clone();
+        handles.push(thread::spawn(move || c.download_wallpaper(&it, &d)));
+    }
+    for h in handles {
+        let p = h.join().expect("thread join").expect("download ok");
+        assert_eq!(fs::read(p).unwrap(), payload);
+    }
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

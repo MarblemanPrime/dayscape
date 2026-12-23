@@ -1,0 +1,11 @@
+[Unit]
+Description=Dayscape - Daily Wallpaper Update
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@BIN_PATH@ apply
+
+[Install]
+WantedBy=default.target

@@ -74,8 +74,8 @@ impl Tray for DayscapeTray {
         }
     }
 
-    fn secondary_activate(&mut self, _x: i32, _y: i32) {
-        self.send(TrayCommand::ShowWindow(ksni::current_xdg_activation_token()));
+    fn secondary_activate(&mut self, _x: i32, _y: i32, xdg_token: Option<String>) {
+        self.send(TrayCommand::ShowWindow(xdg_token));
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -97,38 +97,38 @@ impl Tray for DayscapeTray {
             }),
             MenuItem::Standard(StandardItem {
                 label: "Open Dayscape".to_string(),
-                activate: Box::new(|tray: &mut Self| {
-                    tray.send(TrayCommand::ShowWindow(ksni::current_xdg_activation_token()));
+                activate: Box::new(|tray: &mut Self, xdg_token| {
+                    tray.send(TrayCommand::ShowWindow(xdg_token));
                 }),
                 ..Default::default()
             }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: "Next Wallpaper".to_string(),
-                activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::NextWallpaper)),
+                activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::NextWallpaper)),
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
                 label: "Previous Wallpaper".to_string(),
-                activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::PrevWallpaper)),
+                activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::PrevWallpaper)),
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
                 label: "Refresh Now".to_string(),
-                activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::RefreshNow)),
+                activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::RefreshNow)),
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
                 label: "Learn More About This Photo".to_string(),
                 enabled: has_learn_more,
-                activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::OpenLearnMore)),
+                activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::OpenLearnMore)),
                 ..Default::default()
             }),
             MenuItem::Separator,
             MenuItem::Checkmark(CheckmarkItem {
                 label: "Daily Auto-Refresh".to_string(),
                 checked: self.state.daily_refresh,
-                activate: Box::new(|tray: &mut Self| {
+                activate: Box::new(|tray: &mut Self, _| {
                     let next = !tray.state.daily_refresh;
                     tray.state.daily_refresh = next;
                     tray.send(TrayCommand::ToggleDailyRefresh(next));
@@ -138,7 +138,7 @@ impl Tray for DayscapeTray {
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: "Quit".to_string(),
-                activate: Box::new(|tray: &mut Self| tray.send(TrayCommand::Quit)),
+                activate: Box::new(|tray: &mut Self, _| tray.send(TrayCommand::Quit)),
                 ..Default::default()
             }),
         ]

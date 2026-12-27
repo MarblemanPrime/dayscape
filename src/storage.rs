@@ -166,6 +166,13 @@ impl LibraryStore {
         items.into_iter().map(|e| e.item.clone()).collect()
     }
 
+    pub fn get_item(&self, id: &str) -> Option<&WallpaperItem> {
+        self.entries
+            .iter()
+            .find(|e| e.item.id == id)
+            .map(|e| &e.item)
+    }
+
     pub fn get_local_path(&self, id: &str) -> Option<PathBuf> {
         let path = self
             .entries
@@ -580,8 +587,9 @@ impl StatePersister {
             }
             (c, l)
         };
+        let had_work = cfg_opt.is_some() || lib_opt.is_some();
         let wrote = write_persist_batch(cfg_opt, lib_opt);
-        if wrote {
+        if had_work {
             let mut slot = match lock.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -589,7 +597,7 @@ impl StatePersister {
             slot.saving = false;
             cvar.notify_all();
             drop(slot);
-            if let Some(hook) = &self.on_saved {
+            if wrote && let Some(hook) = &self.on_saved {
                 hook();
             }
         }
@@ -810,6 +818,141 @@ impl<J: Send + 'static> BoundedWorkerPool<J> {
             Ok(g) => g.active_workers,
             Err(p) => p.into_inner().active_workers,
         }
+    }
+}
+
+struct LatestSlot<J> {
+    pending: Option<J>,
+    active: bool,
+}
+
+/// Scale-to-zero single-slot latest-wins background worker.
+/// Rapid bursts coalesce so only the newest job executes, and the worker thread exits when idle.
+pub struct LatestWorker<J: Send + 'static> {
+    slot: Arc<Mutex<LatestSlot<J>>>,
+    handler: Arc<dyn Fn(J) + Send + Sync>,
+    name: &'static str,
+    stack_size: usize,
+}
+
+impl<J: Send + 'static> Clone for LatestWorker<J> {
+    fn clone(&self) -> Self {
+        Self {
+            slot: Arc::clone(&self.slot),
+            handler: Arc::clone(&self.handler),
+            name: self.name,
+            stack_size: self.stack_size,
+        }
+    }
+}
+
+impl<J: Send + 'static> LatestWorker<J> {
+    pub fn new<F>(name: &'static str, stack_size: usize, handler: F) -> Self
+    where
+        F: Fn(J) + Send + Sync + 'static,
+    {
+        Self {
+            slot: Arc::new(Mutex::new(LatestSlot {
+                pending: None,
+                active: false,
+            })),
+            handler: Arc::new(handler),
+            name,
+            stack_size,
+        }
+    }
+
+    pub fn submit(&self, job: J) {
+        let should_spawn = {
+            let mut slot = match self.slot.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            slot.pending = Some(job);
+            if slot.active {
+                false
+            } else {
+                slot.active = true;
+                true
+            }
+        };
+        if should_spawn {
+            let slot_bg = Arc::clone(&self.slot);
+            let handler = Arc::clone(&self.handler);
+            let spawned = thread::Builder::new()
+                .name(self.name.to_string())
+                .stack_size(self.stack_size)
+                .spawn(move || {
+                    loop {
+                        let job_opt = {
+                            let mut slot = match slot_bg.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            match slot.pending.take() {
+                                Some(j) => Some(j),
+                                None => {
+                                    slot.active = false;
+                                    None
+                                }
+                            }
+                        };
+                        let Some(job) = job_opt else {
+                            break;
+                        };
+                        handler(job);
+                    }
+                });
+            if spawned.is_err() {
+                let mut slot = match self.slot.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                slot.active = false;
+            }
+        }
+    }
+}
+
+/// Thread-safe in-flight ID tracker whose RAII tickets guarantee release on drop/eviction.
+#[derive(Clone, Default)]
+pub struct InflightSet {
+    inner: Arc<Mutex<HashSet<String>>>,
+}
+
+impl InflightSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn try_acquire(&self, id: String) -> Option<InflightTicket> {
+        let mut set = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if set.insert(id.clone()) {
+            Some(InflightTicket {
+                inner: Arc::clone(&self.inner),
+                id,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+pub struct InflightTicket {
+    inner: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for InflightTicket {
+    fn drop(&mut self) {
+        let mut set = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        set.remove(&self.id);
     }
 }
 
@@ -1045,5 +1188,56 @@ mod tests {
         assert!(wp_file.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_persister_flush_does_not_deadlock_after_failed_write() {
+        let dir = temp_dir("persist_err");
+        fs::create_dir_all(&dir).unwrap();
+        let bad_target = dir.join("is_a_dir");
+        fs::create_dir_all(&bad_target).unwrap();
+        let good_target = dir.join("config.toml");
+
+        let persister = StatePersister::new();
+        persister.save_config_to(Config::default(), bad_target);
+        // Must clear `saving = false` even though renaming over a directory fails.
+        persister.flush();
+
+        let good_cfg = Config {
+            max_cached_wallpapers: 77,
+            ..Default::default()
+        };
+        persister.save_config_to(good_cfg, good_target.clone());
+        persister.flush();
+
+        let loaded = Config::load_from(&good_target).expect("load recovered config");
+        assert_eq!(loaded.max_cached_wallpapers, 77);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_worker_and_inflight_ticket_behave_cleanly() {
+        let set = InflightSet::new();
+        {
+            let _t1 = set.try_acquire("id1".to_string()).expect("first acquire");
+            assert!(set.try_acquire("id1".to_string()).is_none());
+        }
+        // Released automatically on drop.
+        assert!(set.try_acquire("id1".to_string()).is_some());
+
+        let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let seen_c = Arc::clone(&seen);
+        let worker = LatestWorker::new("test-latest", 256 * 1024, move |v: usize| {
+            thread::sleep(Duration::from_millis(25));
+            seen_c.lock().unwrap().push(v);
+        });
+        for i in 1..=5 {
+            worker.submit(i);
+        }
+        thread::sleep(Duration::from_millis(120));
+        let vals = seen.lock().unwrap().clone();
+        assert!(vals.contains(&5));
+        assert!(vals.len() < 5);
     }
 }

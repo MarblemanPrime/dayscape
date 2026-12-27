@@ -1,11 +1,11 @@
 use crate::api::{BingClient, WallpaperItem, compute_next_index};
 use crate::config::{
-    APP_NAME, Config, config_dir, current_euid, ensure_app_dirs, ensure_private_dir,
+    APP_NAME, Config, FitMode, config_dir, current_euid, ensure_app_dirs, ensure_private_dir,
     resolve_trusted_sibling_exe, thumbs_dir, wallpapers_dir,
 };
 use crate::storage::{
-    BoundedWorkerPool, LibraryStore, StatePersister, prune_orphaned_thumbnails,
-    prune_wallpaper_files,
+    BoundedWorkerPool, InflightSet, InflightTicket, LatestWorker, LibraryStore, StatePersister,
+    prune_orphaned_thumbnails, prune_wallpaper_files,
 };
 use crate::tray::{TrayCommand, TrayController, TrayState, spawn_tray};
 use crate::wallpaper::{apply_wallpaper_headless, open_url};
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,13 +47,38 @@ enum DaemonEvent {
         id: String,
         path: Option<PathBuf>,
     },
+    CachePruned(Vec<PathBuf>),
 }
 
 enum BgJob {
     Prefetch {
         item: WallpaperItem,
         client: BingClient,
+        _ticket: InflightTicket,
     },
+}
+
+struct FetchJob {
+    seq: u64,
+    market: String,
+    auto_apply: bool,
+    client: BingClient,
+}
+
+struct ApplyJob {
+    seq: u64,
+    item: WallpaperItem,
+    cached: Option<PathBuf>,
+    fit: FitMode,
+    lock_screen: bool,
+    from_auto: bool,
+    client: BingClient,
+}
+
+struct PruneJob {
+    max_cached: usize,
+    keep_path: PathBuf,
+    keep_ids: HashSet<String>,
 }
 
 pub fn control_socket_path() -> PathBuf {
@@ -179,7 +204,7 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
         .and_then(|id| wallpapers.iter().position(|w| w.id == id))
         .unwrap_or(0);
 
-    let initial_tray_state = build_tray_state(&config, &wallpapers, current_index);
+    let initial_tray_state = build_tray_state(&config, &library, &wallpapers, current_index, false);
 
     let (ev_tx, ev_rx) = mpsc::sync_channel::<DaemonEvent>(64);
     let tray_sink = {
@@ -194,6 +219,8 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
     };
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let apply_seq = Arc::new(AtomicU64::new(0));
+    let prefetch_inflight = InflightSet::new();
 
     // Scale-to-zero background pool for adjacent wallpaper prefetching.
     let prefetch_pool = {
@@ -204,12 +231,80 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
             16,
             Duration::from_secs(5),
             move |job: BgJob| match job {
-                BgJob::Prefetch { item, client } => {
+                BgJob::Prefetch {
+                    item,
+                    client,
+                    _ticket,
+                } => {
                     let path = client.download_wallpaper(&item, &wallpapers_dir()).ok();
-                    let _ = tx.try_send(DaemonEvent::Prefetched { id: item.id, path });
+                    let _ = tx.send(DaemonEvent::Prefetched { id: item.id, path });
                 }
             },
         )
+    };
+
+    let fetch_worker = {
+        let tx = ev_tx.clone();
+        LatestWorker::new("daemon-fetch", 512 * 1024, move |job: FetchJob| {
+            if let Ok(items) = job.client.fetch_wallpapers(&job.market) {
+                let _ = tx.send(DaemonEvent::Fetched {
+                    seq: job.seq,
+                    market: job.market,
+                    items,
+                    auto_apply: job.auto_apply,
+                });
+            }
+        })
+    };
+
+    let apply_worker = {
+        let tx = ev_tx.clone();
+        let seq_ref = Arc::clone(&apply_seq);
+        LatestWorker::new("daemon-apply", 512 * 1024, move |job: ApplyJob| {
+            if job.seq != seq_ref.load(Ordering::SeqCst) {
+                return;
+            }
+            let path_res = match job.cached {
+                Some(p) if p.is_file() => Ok(p),
+                _ => job.client.download_wallpaper(&job.item, &wallpapers_dir()),
+            };
+            match path_res {
+                Ok(path) => {
+                    if job.seq != seq_ref.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match apply_wallpaper_headless(&path, job.fit, job.lock_screen) {
+                        Ok(()) => {
+                            let _ = tx.send(DaemonEvent::Applied {
+                                seq: job.seq,
+                                item: Box::new(job.item),
+                                path,
+                                from_auto: job.from_auto,
+                            });
+                        }
+                        Err(_) => {
+                            let _ = tx.send(DaemonEvent::ApplyFailed { seq: job.seq });
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(DaemonEvent::ApplyFailed { seq: job.seq });
+                }
+            }
+        })
+    };
+
+    let prune_worker = {
+        let tx = ev_tx.clone();
+        LatestWorker::new("daemon-prune", 256 * 1024, move |job: PruneJob| {
+            if let Ok(removed_paths) =
+                prune_wallpaper_files(&wallpapers_dir(), job.max_cached, Some(&job.keep_path))
+                && !removed_paths.is_empty()
+            {
+                let _ = tx.send(DaemonEvent::CachePruned(removed_paths));
+            }
+            let _ = prune_orphaned_thumbnails(&thumbs_dir(), &job.keep_ids);
+        })
     };
 
     // Unix socket IPC listener thread (PING / RELOAD / QUIT).
@@ -259,9 +354,7 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
     }
 
     let mut request_seq = 0u64;
-    let apply_seq = Arc::new(AtomicU64::new(0));
     let mut pending_apply_id: Option<String> = None;
-    let mut prefetch_inflight: HashSet<String> = HashSet::new();
     let mut last_tick_check = Instant::now();
     let mut gui_child: Option<(Child, Instant)> = None;
 
@@ -271,7 +364,7 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
         &client,
         &config.market,
         config.daily_refresh,
-        &ev_tx,
+        &fetch_worker,
     );
 
     loop {
@@ -312,10 +405,11 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                     &apply_seq,
                     &mut pending_apply_id,
                     &mut request_seq,
-                    &mut prefetch_inflight,
+                    &prefetch_inflight,
                     &prefetch_pool,
+                    &fetch_worker,
+                    &apply_worker,
                     &tray,
-                    &ev_tx,
                 );
             }
             DaemonEvent::Tray(TrayCommand::PrevWallpaper) => {
@@ -329,19 +423,32 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                     &apply_seq,
                     &mut pending_apply_id,
                     &mut request_seq,
-                    &mut prefetch_inflight,
+                    &prefetch_inflight,
                     &prefetch_pool,
+                    &fetch_worker,
+                    &apply_worker,
                     &tray,
-                    &ev_tx,
                 );
             }
             DaemonEvent::Tray(TrayCommand::RefreshNow) => {
-                spawn_fetch(&mut request_seq, &client, &config.market, true, &ev_tx);
+                spawn_fetch(
+                    &mut request_seq,
+                    &client,
+                    &config.market,
+                    true,
+                    &fetch_worker,
+                );
             }
             DaemonEvent::Tray(TrayCommand::ToggleDailyRefresh(enabled)) => {
                 config.daily_refresh = enabled;
                 persister.save_config(config.clone());
-                tray.update_state(build_tray_state(&config, &wallpapers, current_index));
+                tray.update_state(build_tray_state(
+                    &config,
+                    &library,
+                    &wallpapers,
+                    current_index,
+                    pending_apply_id.is_some(),
+                ));
             }
             DaemonEvent::Tray(TrayCommand::OpenLearnMore) => {
                 if let Some(item) = wallpapers.get(current_index) {
@@ -359,20 +466,41 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                 if let Ok(reloaded_lib) = LibraryStore::load() {
                     library = reloaded_lib;
                 }
+                if wallpapers.is_empty() {
+                    wallpapers = library.list_downloaded();
+                }
                 if let Some(id) = config.last_applied_id.as_deref()
                     && let Some(pos) = wallpapers.iter().position(|w| w.id == id)
                 {
                     current_index = pos;
                 }
-                tray.update_state(build_tray_state(&config, &wallpapers, current_index));
+                tray.update_state(build_tray_state(
+                    &config,
+                    &library,
+                    &wallpapers,
+                    current_index,
+                    false,
+                ));
                 if !prev_market.eq_ignore_ascii_case(&config.market) {
-                    spawn_fetch(&mut request_seq, &client, &config.market, false, &ev_tx);
+                    spawn_fetch(
+                        &mut request_seq,
+                        &client,
+                        &config.market,
+                        false,
+                        &fetch_worker,
+                    );
                 }
             }
             DaemonEvent::Tick => {
                 last_tick_check = Instant::now();
                 if config.daily_refresh {
-                    spawn_fetch(&mut request_seq, &client, &config.market, true, &ev_tx);
+                    spawn_fetch(
+                        &mut request_seq,
+                        &client,
+                        &config.market,
+                        true,
+                        &fetch_worker,
+                    );
                 }
             }
             DaemonEvent::Fetched {
@@ -403,7 +531,13 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                         })
                         .unwrap_or(0);
                 }
-                tray.update_state(build_tray_state(&config, &wallpapers, current_index));
+                tray.update_state(build_tray_state(
+                    &config,
+                    &library,
+                    &wallpapers,
+                    current_index,
+                    should_auto,
+                ));
                 if should_auto {
                     if let Some(item) = wallpapers.first().cloned() {
                         spawn_apply(
@@ -414,7 +548,7 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                             &client,
                             &apply_seq,
                             &mut pending_apply_id,
-                            &ev_tx,
+                            &apply_worker,
                         );
                     }
                 } else {
@@ -426,7 +560,7 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                             .or(config.last_applied_id.as_deref()),
                         &library,
                         &client,
-                        &mut prefetch_inflight,
+                        &prefetch_inflight,
                         &prefetch_pool,
                     );
                 }
@@ -458,21 +592,23 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                 config.last_applied_path = Some(path.clone());
                 persister.save_config(config.clone());
 
-                tray.update_state(build_tray_state(&config, &wallpapers, current_index));
+                tray.update_state(build_tray_state(
+                    &config,
+                    &library,
+                    &wallpapers,
+                    current_index,
+                    false,
+                ));
 
-                let max_cached = config.max_cached_wallpapers;
                 let mut keep_ids = library.entry_ids();
                 for w in &wallpapers {
                     keep_ids.insert(w.id.clone());
                 }
-                let keep = path.clone();
-                let _ = thread::Builder::new()
-                    .name("daemon-prune".to_string())
-                    .stack_size(256 * 1024)
-                    .spawn(move || {
-                        let _ = prune_wallpaper_files(&wallpapers_dir(), max_cached, Some(&keep));
-                        let _ = prune_orphaned_thumbnails(&thumbs_dir(), &keep_ids);
-                    });
+                prune_worker.submit(PruneJob {
+                    max_cached: config.max_cached_wallpapers,
+                    keep_path: path.clone(),
+                    keep_ids,
+                });
 
                 prefetch_adjacent(
                     &wallpapers,
@@ -480,7 +616,7 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                     config.last_applied_id.as_deref(),
                     &library,
                     &client,
-                    &mut prefetch_inflight,
+                    &prefetch_inflight,
                     &prefetch_pool,
                 );
             }
@@ -490,7 +626,6 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                 }
             }
             DaemonEvent::Prefetched { id, path } => {
-                prefetch_inflight.remove(&id);
                 if let Some(path) = path
                     && let Some(item) = wallpapers.iter_mut().find(|w| w.id == id)
                 {
@@ -500,9 +635,14 @@ pub fn run_daemon(assume_sni_available: bool) -> Result<()> {
                     persister.save_library(library.clone());
                 }
             }
+            DaemonEvent::CachePruned(removed_paths) => {
+                library.remove_paths(&removed_paths);
+                persister.save_library(library.clone());
+            }
         }
     }
 
+    reap_gui_child(&mut gui_child);
     shutdown.store(true, Ordering::Relaxed);
     let _ = fs::remove_file(&sock_path);
     persister.flush();
@@ -565,8 +705,27 @@ fn acquire_control_socket(sock_path: &Path) -> Result<Option<UnixListener>> {
     }
 }
 
-fn build_tray_state(config: &Config, wallpapers: &[WallpaperItem], idx: usize) -> TrayState {
-    let current = wallpapers.get(idx);
+fn build_tray_state(
+    config: &Config,
+    library: &LibraryStore,
+    wallpapers: &[WallpaperItem],
+    idx: usize,
+    prefer_selected: bool,
+) -> TrayState {
+    let current = if prefer_selected {
+        wallpapers.get(idx)
+    } else {
+        config
+            .last_applied_id
+            .as_deref()
+            .and_then(|id| {
+                wallpapers
+                    .iter()
+                    .find(|w| w.id == id)
+                    .or_else(|| library.get_item(id))
+            })
+            .or_else(|| wallpapers.get(idx))
+    };
     TrayState {
         current_title: current
             .map(|i| i.title.clone())
@@ -579,6 +738,10 @@ fn build_tray_state(config: &Config, wallpapers: &[WallpaperItem], idx: usize) -
             .unwrap_or_default(),
         daily_refresh: config.daily_refresh,
     }
+}
+
+fn is_valid_activation_token(tok: &str) -> bool {
+    !tok.is_empty() && tok.len() <= 256 && !tok.chars().any(|c| c.is_control())
 }
 
 fn reap_gui_child(gui_child: &mut Option<(Child, Instant)>) {
@@ -606,7 +769,7 @@ fn spawn_gui_window(activation_token: Option<&str>, gui_child: &mut Option<(Chil
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(tok) = activation_token
-        && !tok.is_empty()
+        && is_valid_activation_token(tok)
     {
         cmd.env("XDG_ACTIVATION_TOKEN", tok);
         cmd.env("DESKTOP_STARTUP_ID", tok);
@@ -625,26 +788,16 @@ fn spawn_fetch(
     client: &BingClient,
     market: &str,
     auto_apply: bool,
-    ev_tx: &SyncSender<DaemonEvent>,
+    fetch_worker: &LatestWorker<FetchJob>,
 ) {
     *request_seq += 1;
     let seq = *request_seq;
-    let c = client.clone();
-    let mkt = market.to_string();
-    let tx = ev_tx.clone();
-    let _ = thread::Builder::new()
-        .name("daemon-fetch".to_string())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            if let Ok(items) = c.fetch_wallpapers(&mkt) {
-                let _ = tx.try_send(DaemonEvent::Fetched {
-                    seq,
-                    market: mkt,
-                    items,
-                    auto_apply,
-                });
-            }
-        });
+    fetch_worker.submit(FetchJob {
+        seq,
+        market: market.to_string(),
+        auto_apply,
+        client: client.clone(),
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,10 +811,11 @@ fn handle_step(
     apply_seq: &Arc<AtomicU64>,
     pending_apply_id: &mut Option<String>,
     request_seq: &mut u64,
-    prefetch_inflight: &mut HashSet<String>,
+    prefetch_inflight: &InflightSet,
     prefetch_pool: &BoundedWorkerPool<BgJob>,
+    fetch_worker: &LatestWorker<FetchJob>,
+    apply_worker: &LatestWorker<ApplyJob>,
     tray: &TrayController,
-    ev_tx: &SyncSender<DaemonEvent>,
 ) {
     if wallpapers.len() <= 1 {
         let offline = library.list_downloaded();
@@ -673,12 +827,18 @@ fn handle_step(
         .as_deref()
         .or(config.last_applied_id.as_deref());
     let Some(idx) = compute_next_index(wallpapers, *current_index, anchor, delta, true) else {
-        spawn_fetch(request_seq, client, &config.market, false, ev_tx);
+        spawn_fetch(request_seq, client, &config.market, false, fetch_worker);
         return;
     };
     *current_index = idx;
     let item = wallpapers[idx].clone();
-    tray.update_state(build_tray_state(config, wallpapers, *current_index));
+    tray.update_state(build_tray_state(
+        config,
+        library,
+        wallpapers,
+        *current_index,
+        true,
+    ));
     spawn_apply(
         item,
         false,
@@ -687,7 +847,7 @@ fn handle_step(
         client,
         apply_seq,
         pending_apply_id,
-        ev_tx,
+        apply_worker,
     );
     let new_anchor = pending_apply_id
         .as_deref()
@@ -712,48 +872,20 @@ fn spawn_apply(
     client: &BingClient,
     apply_seq: &Arc<AtomicU64>,
     pending_apply_id: &mut Option<String>,
-    ev_tx: &SyncSender<DaemonEvent>,
+    apply_worker: &LatestWorker<ApplyJob>,
 ) {
     let my_seq = apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
     *pending_apply_id = Some(item.id.clone());
     let cached = confined_cached(library, &item);
-    let fit = config.fit_mode;
-    let lock_screen = config.set_lock_screen;
-    let c = client.clone();
-    let seq_ref = Arc::clone(apply_seq);
-    let tx = ev_tx.clone();
-    let _ = thread::Builder::new()
-        .name("daemon-apply".to_string())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            let path_res = match cached {
-                Some(p) if p.is_file() => Ok(p),
-                _ => c.download_wallpaper(&item, &wallpapers_dir()),
-            };
-            match path_res {
-                Ok(path) => {
-                    if my_seq != seq_ref.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    match apply_wallpaper_headless(&path, fit, lock_screen) {
-                        Ok(()) => {
-                            let _ = tx.try_send(DaemonEvent::Applied {
-                                seq: my_seq,
-                                item: Box::new(item),
-                                path,
-                                from_auto,
-                            });
-                        }
-                        Err(_) => {
-                            let _ = tx.try_send(DaemonEvent::ApplyFailed { seq: my_seq });
-                        }
-                    }
-                }
-                Err(_) => {
-                    let _ = tx.try_send(DaemonEvent::ApplyFailed { seq: my_seq });
-                }
-            }
-        });
+    apply_worker.submit(ApplyJob {
+        seq: my_seq,
+        item,
+        cached,
+        fit: config.fit_mode,
+        lock_screen: config.set_lock_screen,
+        from_auto,
+        client: client.clone(),
+    });
 }
 
 fn prefetch_adjacent(
@@ -762,7 +894,7 @@ fn prefetch_adjacent(
     anchor: Option<&str>,
     library: &LibraryStore,
     client: &BingClient,
-    prefetch_inflight: &mut HashSet<String>,
+    prefetch_inflight: &InflightSet,
     prefetch_pool: &BoundedWorkerPool<BgJob>,
 ) {
     let mut candidates = Vec::with_capacity(2);
@@ -779,12 +911,13 @@ fn prefetch_adjacent(
         if confined_cached(library, &item).is_some() {
             continue;
         }
-        if !prefetch_inflight.insert(item.id.clone()) {
+        let Some(ticket) = prefetch_inflight.try_acquire(item.id.clone()) else {
             continue;
-        }
+        };
         prefetch_pool.submit(BgJob::Prefetch {
             item,
             client: client.clone(),
+            _ticket: ticket,
         });
     }
 }
@@ -845,5 +978,14 @@ mod tests {
         assert!(regular_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activation_token_validation_blocks_control_chars_and_oversize() {
+        assert!(is_valid_activation_token("abc-123_XYZ/token"));
+        assert!(!is_valid_activation_token(""));
+        assert!(!is_valid_activation_token("bad\0token"));
+        assert!(!is_valid_activation_token("bad\ntoken"));
+        assert!(!is_valid_activation_token(&"x".repeat(257)));
     }
 }

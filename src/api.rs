@@ -429,11 +429,11 @@ impl BingClient {
         }
         let mut reader = resp.body_mut().as_reader();
 
-        // Read initial bytes directly into a stack buffer (at least 12 bytes if available)
+        // Read initial bytes directly into a stack buffer (at least 14 bytes if available)
         // to verify image magic bytes before creating any temporary file on disk.
         let mut chunk = [0u8; STREAM_CHUNK_BYTES];
         let mut filled = 0usize;
-        while filled < 12 {
+        while filled < 14 {
             let n = reader
                 .read(&mut chunk[filled..])
                 .with_context(|| format!("read image header from {final_url}"))?;
@@ -535,20 +535,29 @@ impl Drop for InflightGuard {
 }
 
 fn parse_declared_content_length(headers: &ureq::http::HeaderMap) -> Result<Option<u64>> {
-    let Some(val) = headers.get("content-length") else {
-        return Ok(None);
-    };
-    let s = val
-        .to_str()
-        .map_err(|_| anyhow!("invalid non-ASCII Content-Length header"))?
-        .trim();
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(anyhow!("malformed Content-Length header: {s:?}"));
+    let mut parsed_opt: Option<u64> = None;
+    for val in headers.get_all("content-length") {
+        let s = val
+            .to_str()
+            .map_err(|_| anyhow!("invalid non-ASCII Content-Length header"))?
+            .trim();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(anyhow!("malformed Content-Length header: {s:?}"));
+        }
+        let parsed = s
+            .parse::<u64>()
+            .map_err(|_| anyhow!("invalid Content-Length number: {s:?}"))?;
+        if let Some(prev) = parsed_opt {
+            if prev != parsed {
+                return Err(anyhow!(
+                    "conflicting Content-Length headers: {prev} vs {parsed}"
+                ));
+            }
+        } else {
+            parsed_opt = Some(parsed);
+        }
     }
-    let parsed = s
-        .parse::<u64>()
-        .map_err(|_| anyhow!("invalid Content-Length number: {s:?}"))?;
-    Ok(Some(parsed))
+    Ok(parsed_opt)
 }
 
 pub fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
@@ -727,7 +736,7 @@ pub fn is_supported_image_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8, 0xFF])
         || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
-        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 14 && bytes.starts_with(b"BM") && bytes[6..10] == [0, 0, 0, 0])
 }
 
 pub fn safe_file_stem(id: &str) -> Result<String> {
@@ -912,7 +921,7 @@ pub fn parse_v2_wallpapers_json(raw: &str) -> Result<Vec<WallpaperItem>> {
         .into_iter()
         .filter_map(|img| {
             let urlbase = img.urlbase.trim().to_string();
-            if urlbase.is_empty() || validate_download_url(&urlbase, true).is_err() {
+            if urlbase.is_empty() || validate_download_url(&urlbase, false).is_err() {
                 return None;
             }
             let startdate = sanitize_display_text(&img.startdate, 64, false);
@@ -964,7 +973,7 @@ pub fn parse_classic_archive_json(raw: &str) -> Result<Vec<WallpaperItem>> {
             } else {
                 return None;
             };
-            if validate_download_url(&full_url, true).is_err() {
+            if validate_download_url(&full_url, false).is_err() {
                 return None;
             }
             let startdate = sanitize_display_text(&img.startdate, 64, false);
@@ -1284,5 +1293,30 @@ mod tests {
         assert!(validate_download_url("https://bad_host.bing.com/a.jpg", false).is_err());
         assert!(validate_download_url("https://-bad.bing.com/a.jpg", false).is_err());
         assert!(validate_download_url("https://www.bing.com/th?id=a.jpg", false).is_ok());
+    }
+
+    #[test]
+    fn parsers_reject_loopback_urls() {
+        let v2 = r#"{"images":[{"startdate":"20261215","urlbase":"http://127.0.0.1:8080/x.jpg","title":"Loop"}]}"#;
+        assert!(parse_v2_wallpapers_json(v2).unwrap().is_empty());
+
+        let classic = r#"{"images":[{"startdate":"20261215","urlbase":"http://localhost/x.jpg","title":"Loop"}]}"#;
+        assert!(parse_classic_archive_json(classic).unwrap().is_empty());
+    }
+
+    #[test]
+    fn content_length_rejects_conflicting_duplicates_and_strict_bmp_magic() {
+        let mut h = ureq::http::HeaderMap::new();
+        h.append("content-length", ureq::http::HeaderValue::from_static("42"));
+        h.append("content-length", ureq::http::HeaderValue::from_static("42"));
+        assert_eq!(parse_declared_content_length(&h).unwrap(), Some(42));
+
+        h.append("content-length", ureq::http::HeaderValue::from_static("99"));
+        assert!(parse_declared_content_length(&h).is_err());
+
+        assert!(!is_supported_image_bytes(b"BM error page!"));
+        assert!(is_supported_image_bytes(
+            b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"
+        ));
     }
 }

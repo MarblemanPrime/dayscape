@@ -5,8 +5,8 @@ use crate::config::{
 };
 use crate::daemon;
 use crate::storage::{
-    BoundedWorkerPool, LibraryStore, StatePersister, is_confined_regular_file,
-    prune_orphaned_thumbnails, prune_wallpaper_files,
+    BoundedWorkerPool, InflightSet, InflightTicket, LatestWorker, LibraryStore, StatePersister,
+    is_confined_regular_file, prune_orphaned_thumbnails, prune_wallpaper_files,
 };
 use crate::wallpaper::{
     apply_wallpaper, is_autostart_enabled, open_folder, open_url, set_autostart,
@@ -25,8 +25,8 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,100 +44,12 @@ struct ThumbJob {
 struct PrefetchJob {
     item: WallpaperItem,
     client: BingClient,
+    _ticket: InflightTicket,
 }
 
 struct PreviewFetchJob {
     item: WallpaperItem,
     client: BingClient,
-}
-
-struct PreviewFetchSlot {
-    pending: Option<PreviewFetchJob>,
-    active: bool,
-}
-
-/// Single-slot latest-wins downloader for uncached Home previews so rapid stepping
-/// only downloads the wallpaper the user settles on.
-#[derive(Clone)]
-struct PreviewFetcher {
-    slot: Arc<Mutex<PreviewFetchSlot>>,
-    ui_tx: Sender<UiEvent>,
-}
-
-impl PreviewFetcher {
-    fn new(ui_tx: Sender<UiEvent>) -> Self {
-        Self {
-            slot: Arc::new(Mutex::new(PreviewFetchSlot {
-                pending: None,
-                active: false,
-            })),
-            ui_tx,
-        }
-    }
-
-    fn submit(&self, job: PreviewFetchJob) {
-        let should_spawn = {
-            let mut slot = match self.slot.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            slot.pending = Some(job);
-            if slot.active {
-                false
-            } else {
-                slot.active = true;
-                true
-            }
-        };
-        if should_spawn {
-            let slot_bg = Arc::clone(&self.slot);
-            let tx = self.ui_tx.clone();
-            let spawned = thread::Builder::new()
-                .name("preview-fetch".to_string())
-                .stack_size(512 * 1024)
-                .spawn(move || {
-                    loop {
-                        let job_opt = {
-                            let mut slot = match slot_bg.lock() {
-                                Ok(g) => g,
-                                Err(p) => p.into_inner(),
-                            };
-                            match slot.pending.take() {
-                                Some(j) => Some(j),
-                                None => {
-                                    slot.active = false;
-                                    None
-                                }
-                            }
-                        };
-                        let Some(job) = job_opt else {
-                            break;
-                        };
-                        match job.client.download_wallpaper(&job.item, &wallpapers_dir()) {
-                            Ok(path) => {
-                                let _ = tx.try_send(UiEvent::PreviewDownloaded {
-                                    id: job.item.id,
-                                    path,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = tx.try_send(UiEvent::PreviewError {
-                                    id: job.item.id,
-                                    message: format!("{err:#}"),
-                                });
-                            }
-                        }
-                    }
-                });
-            if spawned.is_err() {
-                let mut slot = match self.slot.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                slot.active = false;
-            }
-        }
-    }
 }
 
 struct HeroDecodeJob {
@@ -147,98 +59,20 @@ struct HeroDecodeJob {
     is_thumb: bool,
 }
 
-struct HeroDecodeSlot {
-    pending: Option<HeroDecodeJob>,
-    active: bool,
+struct ApplyJob {
+    seq: u64,
+    item: WallpaperItem,
+    cached_path: Option<PathBuf>,
+    fit: FitMode,
+    lock_screen: bool,
+    from_auto_refresh: bool,
+    client: BingClient,
 }
 
-#[derive(Clone)]
-struct HeroDecoder {
-    slot: Arc<Mutex<HeroDecodeSlot>>,
-    seq_ref: Arc<AtomicU64>,
-    ui_tx: Sender<UiEvent>,
-}
-
-impl HeroDecoder {
-    fn new(seq_ref: Arc<AtomicU64>, ui_tx: Sender<UiEvent>) -> Self {
-        Self {
-            slot: Arc::new(Mutex::new(HeroDecodeSlot {
-                pending: None,
-                active: false,
-            })),
-            seq_ref,
-            ui_tx,
-        }
-    }
-
-    fn submit(&self, job: HeroDecodeJob) {
-        let should_spawn = {
-            let mut slot = match self.slot.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            slot.pending = Some(job);
-            if slot.active {
-                false
-            } else {
-                slot.active = true;
-                true
-            }
-        };
-        if should_spawn {
-            let slot_bg = Arc::clone(&self.slot);
-            let seq_ref = Arc::clone(&self.seq_ref);
-            let tx = self.ui_tx.clone();
-            let spawned = thread::Builder::new()
-                .name("hero-decoder".to_string())
-                .stack_size(512 * 1024)
-                .spawn(move || {
-                    loop {
-                        let job_opt = {
-                            let mut slot = match slot_bg.lock() {
-                                Ok(g) => g,
-                                Err(p) => p.into_inner(),
-                            };
-                            match slot.pending.take() {
-                                Some(j) => Some(j),
-                                None => {
-                                    slot.active = false;
-                                    None
-                                }
-                            }
-                        };
-                        let Some(job) = job_opt else {
-                            break;
-                        };
-                        if job.seq != seq_ref.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        if let Ok(pixbuf) =
-                            gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&job.path, 1600, 900, true)
-                            && job.seq == seq_ref.load(Ordering::Relaxed)
-                        {
-                            let _ = tx.try_send(UiEvent::HeroDecoded {
-                                seq: job.seq,
-                                id: job.id,
-                                is_thumb: job.is_thumb,
-                                width: pixbuf.width(),
-                                height: pixbuf.height(),
-                                stride: pixbuf.rowstride() as usize,
-                                has_alpha: pixbuf.has_alpha(),
-                                bytes: pixbuf.read_pixel_bytes(),
-                            });
-                        }
-                    }
-                });
-            if spawned.is_err() {
-                let mut slot = match self.slot.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                slot.active = false;
-            }
-        }
-    }
+struct PruneJob {
+    max_cached: usize,
+    keep_path: PathBuf,
+    keep_ids: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -316,11 +150,13 @@ struct AppState {
     decoding_hero_id: Option<String>,
     thumb_pool: BoundedWorkerPool<ThumbJob>,
     prefetch_pool: BoundedWorkerPool<PrefetchJob>,
-    preview_fetcher: PreviewFetcher,
-    hero_decoder: HeroDecoder,
+    preview_fetcher: LatestWorker<PreviewFetchJob>,
+    hero_decoder: LatestWorker<HeroDecodeJob>,
+    apply_worker: LatestWorker<ApplyJob>,
+    prune_worker: LatestWorker<PruneJob>,
     persister: StatePersister,
     last_self_save: Instant,
-    prefetch_inflight: HashSet<String>,
+    prefetch_inflight: InflightSet,
     library_dirty: bool,
     thumb_widgets: HashMap<String, glib::WeakRef<gtk4::Picture>>,
     _config_monitor: Option<gio::FileMonitor>,
@@ -428,6 +264,7 @@ fn build_and_start(
     let (ui_tx, ui_rx) = async_channel::bounded::<UiEvent>(128);
     let gallery_seq = Arc::new(AtomicU64::new(0));
     let hero_decode_seq = Arc::new(AtomicU64::new(0));
+    let apply_seq = Arc::new(AtomicU64::new(0));
 
     let thumb_pool = {
         let tx = ui_tx.clone();
@@ -499,8 +336,104 @@ fn build_and_start(
         )
     };
 
-    let preview_fetcher = PreviewFetcher::new(ui_tx.clone());
-    let hero_decoder = HeroDecoder::new(Arc::clone(&hero_decode_seq), ui_tx.clone());
+    let preview_fetcher = {
+        let tx = ui_tx.clone();
+        LatestWorker::new(
+            "preview-fetch",
+            512 * 1024,
+            move |job: PreviewFetchJob| match job
+                .client
+                .download_wallpaper(&job.item, &wallpapers_dir())
+            {
+                Ok(path) => {
+                    let _ = tx.try_send(UiEvent::PreviewDownloaded {
+                        id: job.item.id,
+                        path,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.try_send(UiEvent::PreviewError {
+                        id: job.item.id,
+                        message: format!("{err:#}"),
+                    });
+                }
+            },
+        )
+    };
+    let hero_decoder = {
+        let seq_ref = Arc::clone(&hero_decode_seq);
+        let tx = ui_tx.clone();
+        LatestWorker::new("hero-decoder", 512 * 1024, move |job: HeroDecodeJob| {
+            if job.seq != seq_ref.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(pixbuf) =
+                gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&job.path, 1600, 900, true)
+                && job.seq == seq_ref.load(Ordering::Relaxed)
+            {
+                let _ = tx.try_send(UiEvent::HeroDecoded {
+                    seq: job.seq,
+                    id: job.id,
+                    is_thumb: job.is_thumb,
+                    width: pixbuf.width(),
+                    height: pixbuf.height(),
+                    stride: pixbuf.rowstride() as usize,
+                    has_alpha: pixbuf.has_alpha(),
+                    bytes: pixbuf.read_pixel_bytes(),
+                });
+            }
+        })
+    };
+    let apply_worker = {
+        let seq_ref = Arc::clone(&apply_seq);
+        let tx = ui_tx.clone();
+        LatestWorker::new("gui-apply", 512 * 1024, move |job: ApplyJob| {
+            if job.seq != seq_ref.load(Ordering::SeqCst) {
+                return;
+            }
+            let path_res = match job.cached_path {
+                Some(p) if p.is_file() => Ok(p),
+                _ => job.client.download_wallpaper(&job.item, &wallpapers_dir()),
+            };
+            let res = match path_res {
+                Ok(path) => {
+                    if job.seq != seq_ref.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    apply_wallpaper(&path, job.fit, job.lock_screen).map(|()| path)
+                }
+                Err(err) => Err(err),
+            };
+            match res {
+                Ok(path) => {
+                    let _ = tx.try_send(UiEvent::WallpaperApplied {
+                        seq: job.seq,
+                        item: Box::new(job.item),
+                        path,
+                        from_auto_refresh: job.from_auto_refresh,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.try_send(UiEvent::ApplyError {
+                        seq: job.seq,
+                        message: format!("{err:#}"),
+                    });
+                }
+            }
+        })
+    };
+    let prune_worker = {
+        let tx = ui_tx.clone();
+        LatestWorker::new("gui-prune", 256 * 1024, move |job: PruneJob| {
+            if let Ok(removed_paths) =
+                prune_wallpaper_files(&wallpapers_dir(), job.max_cached, Some(&job.keep_path))
+                && !removed_paths.is_empty()
+            {
+                let _ = tx.try_send(UiEvent::CachePruned(removed_paths));
+            }
+            let _ = prune_orphaned_thumbnails(&thumbs_dir(), &job.keep_ids);
+        })
+    };
     let persister = StatePersister::with_hook(Some(Arc::new(daemon::notify_daemon_reload)));
 
     let downloaded_initial = library.list_downloaded();
@@ -523,7 +456,7 @@ fn build_and_start(
         showing_downloaded: false,
         syncing_controls: Rc::new(Cell::new(false)),
         request_seq: 0,
-        apply_seq: Arc::new(AtomicU64::new(0)),
+        apply_seq,
         pending_apply_id: None,
         gallery_seq,
         hero_decode_seq,
@@ -533,9 +466,11 @@ fn build_and_start(
         prefetch_pool,
         preview_fetcher,
         hero_decoder,
+        apply_worker,
+        prune_worker,
         persister,
         last_self_save: Instant::now() - Duration::from_secs(10),
-        prefetch_inflight: HashSet::new(),
+        prefetch_inflight: InflightSet::new(),
         library_dirty: true,
         thumb_widgets: HashMap::new(),
         _config_monitor: config_monitor,
@@ -552,13 +487,23 @@ fn build_and_start(
         let refs_c = refs.clone();
         let state_c = state.clone();
         let tx_c = ui_tx.clone();
-        monitor.connect_changed(move |_, file, _, _| {
-            if file
-                .basename()
-                .and_then(|b| b.to_str().map(str::to_owned))
-                .as_deref()
-                != Some("config.toml")
-            {
+        monitor.connect_changed(move |_, file, other_file, event_type| {
+            if !matches!(
+                event_type,
+                gio::FileMonitorEvent::ChangesDoneHint
+                    | gio::FileMonitorEvent::MovedIn
+                    | gio::FileMonitorEvent::Renamed
+                    | gio::FileMonitorEvent::Created
+            ) {
+                return;
+            }
+            let is_config_toml = |f: &gio::File| {
+                f.basename()
+                    .and_then(|b| b.to_str().map(str::to_owned))
+                    .as_deref()
+                    == Some("config.toml")
+            };
+            if !is_config_toml(file) && !other_file.is_some_and(is_config_toml) {
                 return;
             }
             let recent_self = {
@@ -957,13 +902,16 @@ fn build_ui_window(
             let keep = state.borrow().config.last_applied_path.clone();
             let mut lib = state.borrow().library.clone();
             let tx = ui_tx.clone();
-            thread::spawn(move || {
-                if let Ok(removed) =
-                    lib.clear_cache(&wallpapers_dir(), &thumbs_dir(), keep.as_deref())
-                {
-                    let _ = tx.try_send(UiEvent::CacheCleared(removed));
-                }
-            });
+            let _ = thread::Builder::new()
+                .name("clear-cache".to_string())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    if let Ok(removed) =
+                        lib.clear_cache(&wallpapers_dir(), &thumbs_dir(), keep.as_deref())
+                    {
+                        let _ = tx.try_send(UiEvent::CacheCleared(removed));
+                    }
+                });
         });
     }
 
@@ -1312,7 +1260,6 @@ fn handle_ui_event(
         }
         UiEvent::PrefetchFinished { id, path } => {
             let mut st = state.borrow_mut();
-            st.prefetch_inflight.remove(&id);
             if let Some(path) = path {
                 let updated = if let Some(item) = st.wallpapers.iter_mut().find(|w| w.id == id) {
                     item.local_path = Some(path);
@@ -1431,20 +1378,12 @@ fn handle_ui_event(
                 request_hero_decode(refs, state, &item.id, &path);
             }
 
-            // Prune wallpaper and orphaned thumbnail files in background and sync library on main thread.
-            {
-                let keep = path.clone();
-                let tx = ui_tx.clone();
-                thread::spawn(move || {
-                    if let Ok(removed_paths) =
-                        prune_wallpaper_files(&wallpapers_dir(), max_cached, Some(&keep))
-                        && !removed_paths.is_empty()
-                    {
-                        let _ = tx.try_send(UiEvent::CachePruned(removed_paths));
-                    }
-                    let _ = prune_orphaned_thumbnails(&thumbs_dir(), &keep_ids);
-                });
-            }
+            // Prune wallpaper and orphaned thumbnail files in a coalesced background worker.
+            state.borrow().prune_worker.submit(PruneJob {
+                max_cached,
+                keep_path: path.clone(),
+                keep_ids,
+            });
 
             render_home_or_mark(refs, state, ui_tx, false);
             maybe_prefetch_adjacent(state);
@@ -1507,22 +1446,25 @@ fn trigger_fetch_wallpapers(
         (st.request_seq, st.client.clone(), st.config.market.clone())
     };
     let tx = ui_tx.clone();
-    thread::spawn(move || match client.fetch_wallpapers(&market) {
-        Ok(items) => {
-            let _ = tx.try_send(UiEvent::WallpapersLoaded {
-                seq,
-                market,
-                items,
-                auto_apply_latest,
-            });
-        }
-        Err(err) => {
-            let _ = tx.try_send(UiEvent::WallpapersError {
-                seq,
-                message: format!("{err:#}"),
-            });
-        }
-    });
+    let _ = thread::Builder::new()
+        .name("gui-fetch".to_string())
+        .stack_size(512 * 1024)
+        .spawn(move || match client.fetch_wallpapers(&market) {
+            Ok(items) => {
+                let _ = tx.try_send(UiEvent::WallpapersLoaded {
+                    seq,
+                    market,
+                    items,
+                    auto_apply_latest,
+                });
+            }
+            Err(err) => {
+                let _ = tx.try_send(UiEvent::WallpapersError {
+                    seq,
+                    message: format!("{err:#}"),
+                });
+            }
+        });
 }
 
 fn step_wallpaper(
@@ -1579,58 +1521,34 @@ fn apply_current_wallpaper(
 fn apply_specific_wallpaper(
     refs: &UiRefs,
     state: &Rc<RefCell<AppState>>,
-    ui_tx: &Sender<UiEvent>,
+    _ui_tx: &Sender<UiEvent>,
     item: WallpaperItem,
     from_auto_refresh: bool,
 ) {
     refs.hero_spinner.set_visible(true);
     refs.hero_spinner.start();
 
-    let (client, fit, lock_screen, cached_path, seq_ref, my_seq) = {
+    let (apply_worker, client, fit, lock_screen, cached_path, my_seq) = {
         let mut st = state.borrow_mut();
         let my_seq = st.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
         st.pending_apply_id = Some(item.id.clone());
         (
+            st.apply_worker.clone(),
             st.client.clone(),
             st.config.fit_mode,
             st.config.set_lock_screen,
             confined_cached_path(&st, &item),
-            st.apply_seq.clone(),
             my_seq,
         )
     };
-    let tx = ui_tx.clone();
-    thread::spawn(move || {
-        let path_res = match cached_path {
-            Some(p) if p.is_file() => Ok(p),
-            _ => client.download_wallpaper(&item, &wallpapers_dir()),
-        };
-        let res = match path_res {
-            Ok(path) => {
-                // Skip applying if the user already triggered a newer Next/Prev/Apply action.
-                if my_seq != seq_ref.load(Ordering::SeqCst) {
-                    return;
-                }
-                apply_wallpaper(&path, fit, lock_screen).map(|()| path)
-            }
-            Err(err) => Err(err),
-        };
-        match res {
-            Ok(path) => {
-                let _ = tx.try_send(UiEvent::WallpaperApplied {
-                    seq: my_seq,
-                    item: Box::new(item),
-                    path,
-                    from_auto_refresh,
-                });
-            }
-            Err(err) => {
-                let _ = tx.try_send(UiEvent::ApplyError {
-                    seq: my_seq,
-                    message: format!("{err:#}"),
-                });
-            }
-        }
+    apply_worker.submit(ApplyJob {
+        seq: my_seq,
+        item,
+        cached_path,
+        fit,
+        lock_screen,
+        from_auto_refresh,
+        client,
     });
 }
 
@@ -1661,48 +1579,51 @@ fn save_current_copy(refs: &UiRefs, state: &Rc<RefCell<AppState>>, ui_tx: &Sende
 
         let item_c = item.clone();
         let tx = tx_c.clone();
-        thread::spawn(move || {
-            let copy_res = (|| -> Result<PathBuf> {
-                let src = match cached {
-                    Some(p) => p,
-                    None => client.download_wallpaper(&item_c, &wallpapers_dir())?,
-                };
-                let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-                let seq = EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let part = parent.join(format!(
-                    ".dayscape_export.{}.{seq}.part",
-                    std::process::id()
-                ));
-                let write_res = (|| -> Result<()> {
-                    let mut opts = OpenOptions::new();
-                    opts.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        opts.mode(0o644);
+        let _ = thread::Builder::new()
+            .name("export-copy".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let copy_res = (|| -> Result<PathBuf> {
+                    let src = match cached {
+                        Some(p) => p,
+                        None => client.download_wallpaper(&item_c, &wallpapers_dir())?,
+                    };
+                    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+                    let seq = EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let part = parent.join(format!(
+                        ".dayscape_export.{}.{seq}.part",
+                        std::process::id()
+                    ));
+                    let write_res = (|| -> Result<()> {
+                        let mut opts = OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.mode(0o644);
+                        }
+                        let mut dst_file = opts.open(&part)?;
+                        let mut src_file = fs::File::open(&src)?;
+                        io::copy(&mut src_file, &mut dst_file)?;
+                        dst_file.sync_all()?;
+                        drop(dst_file);
+                        if let Ok(meta) = fs::symlink_metadata(&dest)
+                            && meta.file_type().is_symlink()
+                        {
+                            anyhow::bail!("refusing to overwrite symlink {}", dest.display());
+                        }
+                        fs::rename(&part, &dest)?;
+                        Ok(())
+                    })();
+                    if write_res.is_err() {
+                        let _ = fs::remove_file(&part);
                     }
-                    let mut dst_file = opts.open(&part)?;
-                    let mut src_file = fs::File::open(&src)?;
-                    io::copy(&mut src_file, &mut dst_file)?;
-                    dst_file.sync_all()?;
-                    drop(dst_file);
-                    if let Ok(meta) = fs::symlink_metadata(&dest)
-                        && meta.file_type().is_symlink()
-                    {
-                        anyhow::bail!("refusing to overwrite symlink {}", dest.display());
-                    }
-                    fs::rename(&part, &dest)?;
-                    Ok(())
-                })();
-                if write_res.is_err() {
-                    let _ = fs::remove_file(&part);
-                }
-                write_res?;
-                Ok(dest)
-            })()
-            .map_err(|e| format!("{e:#}"));
-            let _ = tx.try_send(UiEvent::CopySaved(copy_res));
-        });
+                    write_res?;
+                    Ok(dest)
+                })()
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.try_send(UiEvent::CopySaved(copy_res));
+            });
     });
 }
 
@@ -2057,7 +1978,7 @@ fn request_hero_decode(refs: &UiRefs, state: &Rc<RefCell<AppState>>, item_id: &s
 }
 
 fn maybe_prefetch_adjacent(state: &Rc<RefCell<AppState>>) {
-    let mut st = state.borrow_mut();
+    let st = state.borrow();
     let anchor = st
         .pending_apply_id
         .as_deref()
@@ -2080,11 +2001,15 @@ fn maybe_prefetch_adjacent(state: &Rc<RefCell<AppState>>) {
         if confined_cached_path(&st, &item).is_some() {
             continue;
         }
-        if !st.prefetch_inflight.insert(item.id.clone()) {
+        let Some(ticket) = st.prefetch_inflight.try_acquire(item.id.clone()) else {
             continue;
-        }
+        };
         let client = st.client.clone();
-        st.prefetch_pool.submit(PrefetchJob { item, client });
+        st.prefetch_pool.submit(PrefetchJob {
+            item,
+            client,
+            _ticket: ticket,
+        });
     }
 }
 

@@ -243,6 +243,35 @@ fn run_cmd_with_timeout(
         .spawn()
         .with_context(|| format!("execute `{program}`"))?;
 
+    let mut stdout_buf = Vec::new();
+    let stdout_handle = if capture_stdout {
+        child.stdout.take().and_then(|stdout| {
+            thread::Builder::new()
+                .name("cmd-stdout".to_string())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stdout.take(512 * 1024).read_to_end(&mut buf);
+                    buf
+                })
+                .ok()
+        })
+    } else {
+        None
+    };
+
+    let stderr_handle = child.stderr.take().and_then(|stderr| {
+        thread::Builder::new()
+            .name("cmd-stderr".to_string())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.take(4096).read_to_end(&mut buf);
+                buf
+            })
+            .ok()
+    });
+
     let deadline = Instant::now() + timeout;
     let mut sleep_ms = 5u64;
     let status = loop {
@@ -255,6 +284,12 @@ fn run_cmd_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(anyhow!(
                         "`{program}` timed out after {}s",
                         timeout.as_secs()
@@ -266,16 +301,17 @@ fn run_cmd_with_timeout(
         }
     };
 
-    let mut stdout_buf = Vec::new();
-    if capture_stdout && let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_end(&mut stdout_buf);
+    if let Some(h) = stdout_handle
+        && let Ok(buf) = h.join()
+    {
+        stdout_buf = buf;
     }
 
+    let stderr_buf = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
     if !status.success() {
-        let mut stderr_buf = Vec::new();
-        if let Some(stderr) = child.stderr.take() {
-            let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
-        }
         let stderr = String::from_utf8_lossy(&stderr_buf);
         return Err(anyhow!(
             "`{program} {}` exited with {status}: {}",
@@ -480,11 +516,22 @@ pub fn format_cosmic_bg_config(path: &Path, fit: FitMode) -> String {
 }
 
 fn write_atomic_file_with_mode(path: &Path, contents: &str, mode: u32) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create parent dir {}", parent.display()))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && parent != Path::new(".")
+    {
+        if mode == 0o600 {
+            crate::config::ensure_private_dir(parent)
+                .with_context(|| format!("create private parent dir {}", parent.display()))?;
+        } else {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dir {}", parent.display()))?;
+        }
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let seq = WP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> Result<()> {
@@ -502,7 +549,8 @@ fn write_atomic_file_with_mode(path: &Path, contents: &str, mode: u32) -> Result
             .with_context(|| format!("create temp file {}", tmp.display()))?;
         file.write_all(contents.as_bytes())
             .with_context(|| format!("write temp file {}", tmp.display()))?;
-        file.flush()?;
+        file.sync_data()
+            .with_context(|| format!("sync temp file {}", tmp.display()))?;
         drop(file);
         fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
         Ok(())
